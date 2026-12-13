@@ -24,6 +24,10 @@ pub struct EngineInfo {
     #[serde(default)] pub model: String,
     #[serde(default)] pub version: String,
     #[serde(default)] pub quant: String,
+    // 投机解码参数（spec=草稿长度配置、mtp_max=多token预测上限、lookup=lookup decoding）
+    #[serde(default)] pub spec: i64,
+    #[serde(default, rename = "mtp_max")] pub mtp_max: i64,
+    #[serde(default)] pub lookup: i64,
     #[serde(default, rename = "vram_free_mib")] pub vram_free_mib: i64,
     #[serde(default, rename = "expert_cache_mib")] pub expert_cache_mib: i64,
     #[serde(default, rename = "ram_experts_mib")] pub ram_experts_mib: i64,

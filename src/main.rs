@@ -260,7 +260,7 @@ enum TrayMsg {
 }
 
 // 窗口高度常量（与 ui/app.slint 的行高对应）
-const H_EXPANDED: f32 = 365.0; // 标题34 + 主体235 + 趋势图46 + 底栏26 + 边距24
+const H_EXPANDED: f32 = 335.0; // 标题34 + 主体205 + 趋势图46 + 底栏26 + 边距24
 const H_COLLAPSED: f32 = 58.0;
 const H_SETTINGS: f32 = 268.0; // 标题34 + 设置面板210 + 边距24
 const W_WINDOW: f32 = 356.0;
@@ -540,15 +540,35 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
         .into(),
     );
     let mut meta = Vec::new();
-    if has_model {
-        if !snap.engine.quant.is_empty() {
-            meta.push(snap.engine.quant.clone());
-        }
-        if !snap.engine.version.is_empty() {
-            meta.push(format!("v{}", snap.engine.version));
-        }
+    if has_model && !snap.engine.quant.is_empty() {
+        meta.push(snap.engine.quant.clone());
     }
     ui.set_quant_text(meta.join(" · ").into());
+
+    // 模型行附加标识：text/image 模态 + 投机解码参数
+    let m_lower = snap.engine.model.to_lowercase();
+    let modality = if m_lower.contains("vl")
+        || m_lower.contains("vision")
+        || m_lower.contains("omni")
+        || m_lower.contains("image")
+        || m_lower.contains("audio")
+    {
+        "image"
+    } else {
+        "text"
+    };
+    ui.set_modality_text(modality.into());
+    ui.set_modality_color(if modality == "image" {
+        color(122, 222, 160)
+    } else {
+        color(132, 160, 222)
+    });
+    let spec_text = if snap.engine.spec > 0 || snap.engine.lookup > 0 {
+        format!("spec {} · lk {}", snap.engine.spec, snap.engine.lookup)
+    } else {
+        String::new()
+    };
+    ui.set_spec_text(spec_text.into());
 
     let status = if busy {
         let mut t = "生成中".to_string();
@@ -671,38 +691,6 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
                 .collect::<Vec<_>>()
                 .join(" · "),
             _ => "-".to_string(),
-        }
-        .into(),
-    );
-
-    ui.set_hit_text(
-        match &last {
-            None => "-".to_string(),
-            Some(r) => {
-                let mut t = format!("前缀 {:.1}%", r.hit_rate * 100.0);
-                if r.drafts_offered > 0 {
-                    t.push_str(&format!(
-                        " · Draft {:.1}% (均 {:.1})",
-                        100.0 * r.drafts_accepted as f64 / r.drafts_offered as f64,
-                        r.draft_len
-                    ));
-                }
-                t
-            }
-        }
-        .into(),
-    );
-
-    ui.set_last_text(
-        match &last {
-            None => "-".to_string(),
-            Some(r) => format!(
-                "{} tok · {:.1}s · {} · TTFT {:.2}s",
-                state::k(r.output_tokens),
-                r.duration_s,
-                r.finish,
-                r.ttft_s
-            ),
         }
         .into(),
     );

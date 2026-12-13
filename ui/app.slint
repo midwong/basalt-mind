@@ -81,6 +81,9 @@ export component MainWindow inherits Window {
     // ── 数据（Rust 侧写入，已格式化） ──
     in property <string> model-text: "-";
     in property <string> quant-text: "";
+    in property <string> modality-text: "";
+    in property <color> modality-color: #84A0DE;
+    in property <string> spec-text: "";
     in property <string> status-text: "连接中…";
     in property <color> status-color: #84848F;
     in property <string> decode-text: "-";
@@ -90,8 +93,6 @@ export component MainWindow inherits Window {
     in property <string> ctx-text: "-";
     in property <string> vram-text: "-";
     in property <string> gpu-text: "-";
-    in property <string> hit-text: "-";
-    in property <string> last-text: "-";
     in property <string> log-text: "";
     in property <color> log-color: #77777F;
     in property <string> conn-text: "● 连接中…";
@@ -234,7 +235,41 @@ export component MainWindow inherits Window {
                 padding-bottom: 8px;
                 spacing: 0px;
 
-                StatRow { label: "模型"; value: root.model-text; value-bold: true; }
+                // 模型行：名称 + 量化 + 模态标识 + 投机解码参数（两行，避免单行溢出）
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: root.model-text; color: #E6E6EC; font-size: 12px; font-weight: 700;
+                        overflow: elide; height: 16px; vertical-alignment: center;
+                    }
+                    HorizontalLayout {
+                        height: 14px;
+                        spacing: 6px;
+                        Text {
+                            text: root.quant-text; color: #8B93A7; font-size: 10px;
+                            overflow: elide; width: 60px; vertical-alignment: center;
+                        }
+                        if root.modality-text != "" : Rectangle {
+                            background: #FFFFFF14;
+                            border-radius: 4px;
+                            height: 14px;
+                            width: 30px;
+                            Text {
+                                text: root.modality-text;
+                                color: root.modality-color;
+                                font-size: 9px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: 100%;
+                                height: 100%;
+                            }
+                        }
+                        Text {
+                            text: root.spec-text; color: #84848F; font-size: 10px;
+                            overflow: elide; width: parent.width - 96px; vertical-alignment: center;
+                        }
+                    }
+                }
                 StatRow { label: "状态"; value: root.status-text; value-color: root.status-color; }
 
                 // 速度大数字
@@ -291,8 +326,6 @@ export component MainWindow inherits Window {
                 StatRow { label: "上下文"; value: root.ctx-text; }
                 StatRow { label: "显存"; value: root.vram-text; }
                 StatRow { label: "GPU"; value: root.gpu-text; }
-                StatRow { label: "命中"; value: root.hit-text; }
-                StatRow { label: "上次"; value: root.last-text; }
 
                 Rectangle { height: 11px; Rectangle { y: 5px; height: 1px; background: #FFFFFF1F; } }
 
