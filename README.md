@@ -2,7 +2,8 @@
 
 用 **Rust + Slint** 完全复刻 WPF 版 `basaltMind` 的桌面悬浮监控面板，目标是极低的内存占用。
 面板常驻屏幕一角，实时显示 Basalt 推理服务的 decode / prefill 速度、GPU 状态与累计用量。
-<img width="260" height="227" alt="image" src="https://github.com/user-attachments/assets/ed7f2d7c-647d-46c0-b786-ca025d1710c9" />
+
+<img width="534" height="512" alt="image" src="https://github.com/user-attachments/assets/4ac569b4-7251-4791-9a04-527e1e5900d1" />
 <img width="256" height="36" alt="image" src="https://github.com/user-attachments/assets/43fc8978-3e6a-4202-a03e-a4b16437231e" />
 <img width="56" height="56" alt="image" src="https://github.com/user-attachments/assets/00bcd135-8c62-46d6-bdc7-d16124471cf4" />
 <img width="122" height="110" alt="image" src="https://github.com/user-attachments/assets/57197b77-2c4b-4576-b1fd-bc118e3ded90" />
