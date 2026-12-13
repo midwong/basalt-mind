@@ -260,7 +260,7 @@ enum TrayMsg {
 }
 
 // 窗口高度常量（与 ui/app.slint 的行高对应）
-const H_EXPANDED: f32 = 335.0; // 标题34 + 主体205 + 趋势图46 + 底栏26 + 边距24
+const H_EXPANDED: f32 = 445.0; // 容纳模型两行 + 趋势图 + 上下文进度条 + GPU 温度趋势 + 底栏
 const H_COLLAPSED: f32 = 58.0;
 const H_SETTINGS: f32 = 268.0; // 标题34 + 设置面板210 + 边距24
 const W_WINDOW: f32 = 356.0;
@@ -663,6 +663,23 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
         }
         .into(),
     );
+    // 上下文进度条：比例 + 颜色（越满越暖）
+    let (ctx_frac, ctx_color) = match slot.filter(|s| s.n_ctx > 0) {
+        Some(s) => {
+            let f = (s.ctx_used as f64 / s.n_ctx as f64).clamp(0.0, 1.0);
+            let c = if f > 0.85 {
+                color(255, 96, 88)
+            } else if f > 0.6 {
+                color(255, 150, 80)
+            } else {
+                color(110, 160, 220)
+            };
+            (f as f32, c)
+        }
+        None => (0.0, color(110, 160, 220)),
+    };
+    ui.set_ctx_frac(ctx_frac);
+    ui.set_ctx_color(ctx_color);
 
     let mut vram = format!("空闲 {} MiB", snap.engine.vram_free_mib);
     if snap.engine.expert_cache_mib > 0 || snap.engine.ram_experts_mib > 0 {
@@ -694,6 +711,26 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
         }
         .into(),
     );
+
+    // GPU 温度迷你趋势线（颜色表达温度状态）
+    if let Some(hw) = &snap.hardware {
+        if let Some(g) = hw.gpus.first() {
+            chart::push_temp(g.temp as f32);
+            let tcol = if g.temp >= 80 {
+                (255, 96, 88)
+            } else if g.temp >= 60 {
+                (255, 150, 80)
+            } else {
+                (110, 160, 220)
+            };
+            let scale = ui.window().scale_factor();
+            let w = ((W_WINDOW - 24.0 - 28.0) * scale).round() as u32;
+            let h = (7.0 * scale).round() as u32;
+            let rgba = chart::build_temp(w, h, tcol);
+            let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
+            ui.set_temp_chart(slint::Image::from_rgba8(buf));
+        }
+    }
 
     ui.set_totals_text(
         match &snap.totals {

@@ -16,6 +16,65 @@ pub fn push(v: f32) {
     h.push(v);
 }
 
+static TEMPS: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+
+/// 推入一个 GPU 温度采样。
+pub fn push_temp(v: f32) {
+    let mut h = TEMPS.lock().unwrap();
+    if h.len() >= N {
+        h.remove(0);
+    }
+    h.push(v);
+}
+
+/// 生成 w×h 的 GPU 温度迷你折线（固定量程 30~100°C，颜色由调用方给定）。
+pub fn build_temp(w: u32, h: u32, c: (u8, u8, u8)) -> Vec<u8> {
+    let mut buf = vec![0u8; w as usize * h as usize * 4];
+    let hist = TEMPS.lock().unwrap();
+    let n = hist.len();
+    if n < 2 || w < 4 || h < 4 {
+        return buf;
+    }
+    let top = 1.0f32;
+    let bot = (h - 1) as f32;
+    let span = bot - top;
+    let lo = 30.0f32;
+    let hi = 100.0f32;
+    let mut prev: Option<f32> = None;
+    for x in 0..w {
+        let t = x as f32 / (w - 1) as f32;
+        let pos = t * (n as f32 - 1.0);
+        let i0 = pos.floor() as usize;
+        let i1 = (i0 + 1).min(n - 1);
+        let f = pos - i0 as f32;
+        let v = hist[i0] * (1.0 - f) + hist[i1] * f;
+        let nv = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let y = bot - nv * span;
+        let yi = y as i32;
+        match prev {
+            Some(py) => {
+                let pyi = py as i32;
+                let steps = (yi - pyi).abs().max(1);
+                for s in 0..=steps {
+                    let yy = pyi + (yi - pyi) * s / steps;
+                    px(&mut buf, w, x, yy as u32, (c.0, c.1, c.2, 255));
+                    if (yy + 1) < h as i32 {
+                        px(&mut buf, w, x, (yy + 1) as u32, (c.0, c.1, c.2, 160));
+                    }
+                }
+            }
+            None => {
+                px(&mut buf, w, x, yi as u32, (c.0, c.1, c.2, 255));
+                if (yi + 1) < h as i32 {
+                    px(&mut buf, w, x, (yi + 1) as u32, (c.0, c.1, c.2, 160));
+                }
+            }
+        }
+        prev = Some(y);
+    }
+    buf
+}
+
 fn px(buf: &mut [u8], w: u32, x: u32, y: u32, c: (u8, u8, u8, u8)) {
     if x >= w || y >= buf.len() as u32 / 4 {
         return;
