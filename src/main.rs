@@ -18,6 +18,7 @@ slint::include_modules!();
 mod sse;
 mod settings;
 mod state;
+mod chart;
 
 use sse::StreamMsg;
 use settings::Settings;
@@ -243,6 +244,9 @@ const BALL_D: f32 = 60.0;
 // 两次单击间隔小于该值（ms）视为双击
 const DBL_CLICK_MS: u64 = 500;
 
+// 当前是否忙（供 200ms 定时器重绘趋势图取色）
+static BUSY_FLAG: AtomicBool = AtomicBool::new(false);
+
 /// 当前时间（ms），仅用于双击间隔比较
 fn now_ms() -> u64 {
     std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64
@@ -256,7 +260,7 @@ enum TrayMsg {
 }
 
 // 窗口高度常量（与 ui/app.slint 的行高对应）
-const H_EXPANDED: f32 = 319.0; // 标题34 + 主体235 + 底栏26 + 边距24
+const H_EXPANDED: f32 = 365.0; // 标题34 + 主体235 + 趋势图46 + 底栏26 + 边距24
 const H_COLLAPSED: f32 = 58.0;
 const H_SETTINGS: f32 = 268.0; // 标题34 + 设置面板210 + 边距24
 const W_WINDOW: f32 = 356.0;
@@ -491,6 +495,21 @@ fn handle_logs(data: &str, ui: &MainWindow, last_log_id: &mut i64) {
     }
 }
 
+/// 重绘 decode 趋势图（CPU 光栅化，只占一张小位图）。phase 驱动末端光点呼吸。
+fn update_chart(ui: &MainWindow, busy: bool) {
+    let scale = ui.window().scale_factor();
+    let w = (((W_WINDOW - 24.0) - 28.0) * scale).round() as u32;
+    let h = (46.0 * scale).round() as u32;
+    if w < 4 || h < 8 {
+        return;
+    }
+    let phase = ((now_ms() % 1500) as f32) / 1500.0;
+    let accent = if busy { (255, 122, 61) } else { (150, 160, 190) };
+    let rgba = chart::build(w, h, phase, accent);
+    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
+    ui.set_decode_chart(slint::Image::from_rgba8(buf));
+}
+
 fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::RequestInfo>) {
     let Ok(snap) = serde_json::from_str::<state::StateSnapshot>(data) else {
         return;
@@ -578,6 +597,11 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
     // Basalt 主题：无任务白色，有任务橙色
     ui.set_decode_color(if busy { accent() } else { idle_fg() });
     ui.set_prefill_color(if busy { accent() } else { idle_fg() });
+
+    // 趋势图：推入采样 + 重绘（同时记录忙闲供定时器取色）
+    BUSY_FLAG.store(busy, Ordering::Relaxed);
+    chart::push(decode.map(|v| v as f32).unwrap_or(0.0));
+    update_chart(&ui, busy);
 
     let prefill = snap
         .live
@@ -1264,6 +1288,11 @@ fn main() {
                     ));
                     apply_size(&ui, *show_settings_tick.borrow());
                 }
+            }
+
+            // 趋势图呼吸动画：每 tick 重绘（仅展开态可见时）
+            if !ui.get_collapsed() && !ui.get_show_settings() {
+                update_chart(&ui, BUSY_FLAG.load(Ordering::Relaxed));
             }
 
             static LAST_SEC: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);

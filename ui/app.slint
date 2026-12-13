@@ -103,6 +103,8 @@ export component MainWindow inherits Window {
     // Basalt 主题：空闲白色、有任务橙色（Rust 侧按忙闲写入）
     in property <color> decode-color: #EDEDF2;
     in property <color> prefill-color: #EDEDF2;
+    // decode 趋势图（Rust 侧 CPU 光栅化生成）
+    in property <image> decode-chart;
 
     // ── 小球状态：拖到屏幕边缘就近收缩成一个球 ──
     in property <bool> in-ball: false;
@@ -266,6 +268,23 @@ export component MainWindow inherits Window {
                             color: #84848F;
                             font-size: 10px;
                         }
+                    }
+                }
+
+                // decode 趋势图（CPU 光栅化，低内存）：面积渐变 + 折线 + 呼吸光点
+                Rectangle {
+                    height: 46px;
+                    Image {
+                        source: root.decode-chart;
+                        width: 100%;
+                        height: 100%;
+                    }
+                    Text {
+                        text: "decode t/s · 趋势";
+                        color: #FFFFFF40;
+                        font-size: 9px;
+                        x: parent.width - 84px;
+                        y: 0px;
                     }
                 }
 
