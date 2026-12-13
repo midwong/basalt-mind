@@ -1,0 +1,1496 @@
+#![windows_subsystem = "windows"]
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::TimeZone;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::winit_030::WinitWindowAccessor;
+use slint::{Color, PhysicalPosition, Timer, TimerMode};
+
+slint::include_modules!();
+
+mod sse;
+mod settings;
+mod state;
+
+use sse::StreamMsg;
+use settings::Settings;
+
+/// 应用图标（build.rs 生成；托盘/窗口图标与 exe 资源共用同一份）
+const ICON_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/basalt.ico"));
+
+// ── Win32 FFI（手写，签名稳定，不依赖 windows crate） ─────────────
+
+mod ffi {
+    use std::ffi::c_void;
+
+    pub type WNDPROC = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
+
+    #[repr(C)]
+    pub struct RECT {
+        pub l: i32,
+        pub t: i32,
+        pub r: i32,
+        pub b: i32,
+    }
+
+    #[repr(C)]
+    pub struct POINT {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[repr(C)]
+    pub struct MONITORINFO {
+        pub cb_size: u32,
+        pub rc_monitor: RECT,
+        pub rc_work: RECT,
+        pub flags: u32,
+    }
+
+    #[repr(C)]
+    pub struct MSG {
+        pub hwnd: *mut c_void,
+        pub message: u32,
+        pub w_param: usize,
+        pub l_param: isize,
+        pub time: u32,
+        pub pt: POINT,
+        pub l_private: u32,
+    }
+
+    #[repr(C)]
+    pub struct WNDCLASSEXW {
+        pub cb_size: u32,
+        pub style: u32,
+        pub lpfn_wnd_proc: WNDPROC,
+        pub cb_cls_extra: i32,
+        pub cb_wnd_extra: i32,
+        pub h_instance: *mut c_void,
+        pub h_icon: *mut c_void,
+        pub h_cursor: *mut c_void,
+        pub h_br_background: *mut c_void,
+        pub lpsz_menu_name: *const u16,
+        pub lpsz_class_name: *const u16,
+        pub h_icon_sm: *mut c_void,
+    }
+
+    #[repr(C)]
+    pub struct NOTIFYICONDATAW {
+        pub cb_size: u32,
+        pub hwnd: *mut c_void,
+        pub uid: u32,
+        pub flags: u32,
+        pub callback_msg: u32,
+        pub hicon: *mut c_void,
+        pub sz_tip: [u16; 128],
+        pub dw_state: u32,
+        pub dw_state_mask: u32,
+        pub sz_info: [u16; 256],
+        pub timeout_or_version: u32,
+        pub sz_info_title: [u16; 64],
+        pub dw_info_flags: u32,
+        pub guid_item: [u32; 4],
+        pub h_balloon_icon: *mut c_void,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn RegisterClassExW(lp_wc: *const WNDCLASSEXW) -> u16;
+        pub fn CreateWindowExW(
+            ex_style: u32,
+            class: *const u16,
+            window: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: *mut c_void,
+            menu: *mut c_void,
+            instance: *mut c_void,
+            param: *const c_void,
+        ) -> *mut c_void;
+        pub fn DestroyWindow(hwnd: *mut c_void) -> i32;
+        pub fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize;
+        pub fn GetMessageW(msg: *mut MSG, hwnd: *mut c_void, min: u32, max: u32) -> i32;
+        pub fn TranslateMessage(msg: *const MSG) -> i32;
+        pub fn DispatchMessageW(msg: *const MSG) -> isize;
+        pub fn SetWindowPos(
+            hwnd: *mut c_void,
+            after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        pub fn LoadImageW(
+            inst: *mut c_void,
+            name: *const u16,
+            type_: u32,
+            cx: i32,
+            cy: i32,
+            load: u32,
+        ) -> *mut c_void;
+        pub fn CreatePopupMenu() -> *mut c_void;
+        pub fn AppendMenuW(h_menu: *mut c_void, flags: u32, id: usize, item: *const u16) -> i32;
+        pub fn TrackPopupMenu(
+            h_menu: *mut c_void,
+            flags: u32,
+            x: i32,
+            y: i32,
+            reserved: i32,
+            hwnd: *mut c_void,
+            rect: *const c_void,
+        ) -> i32;
+        pub fn DestroyMenu(h_menu: *mut c_void) -> i32;
+        pub fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        pub fn GetCursorPos(pt: *mut POINT) -> i32;
+        pub fn GetWindowRect(hwnd: *mut c_void, rect: *mut RECT) -> i32;
+        pub fn GetAsyncKeyState(vkey: i32) -> i16;
+        pub fn GetWindowLongW(hwnd: *mut c_void, idx: i32) -> i32;
+        pub fn SetWindowLongW(hwnd: *mut c_void, idx: i32, val: i32) -> i32;
+        pub fn FindWindowW(class: *const u16, title: *const u16) -> *mut c_void;
+        pub fn SendMessageW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize;
+        pub fn PostMessageW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> i32;
+        pub fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        pub fn MonitorFromWindow(hwnd: *mut c_void, flags: u32) -> *mut c_void;
+        pub fn GetMonitorInfoW(hmonitor: *mut c_void, info: *mut MONITORINFO) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        pub fn Shell_NotifyIconW(msg: u32, data: *const NOTIFYICONDATAW) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        pub fn CreateMutexW(attrs: *const c_void, owned: i32, name: *const u16) -> *mut c_void;
+        pub fn GetLastError() -> u32;
+    }
+}
+
+// Win32 常量
+const WM_TRAY: u32 = 0x8001; // WM_APP + 1
+const WM_UPDATE_TIP: u32 = 0x8002; // WM_APP + 2：更新托盘悬浮提示
+const WM_EXIT_WAKE: u32 = 0x8003; // WM_APP + 3：唤醒托盘线程退出
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_SETICON: u32 = 0x0080;
+const ICON_SMALL: usize = 0;
+const ICON_BIG: usize = 1;
+const NIM_ADD: u32 = 0;
+const NIM_MODIFY: u32 = 1;
+const NIM_DELETE: u32 = 2;
+const NIF_MESSAGE: u32 = 1;
+const NIF_ICON: u32 = 2;
+const NIF_TIP: u32 = 4;
+const MF_STRING: u32 = 0x0000;
+const MF_CHECKED: u32 = 0x0008;
+const TPM_RIGHTBUTTON: u32 = 0x0002;
+const TPM_RETURNCMD: u32 = 0x00000100;
+const HWND_MESSAGE: isize = -3;
+const HWND_TOPMOST: isize = -1;
+const HWND_NOTOPMOST: isize = -2;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const IMAGE_ICON: u32 = 1;
+const LR_LOADFROMFILE: u32 = 0x0010;
+const LR_DEFAULTSIZE: u32 = 0x0040;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+const ID_SHOW: usize = 101;
+const ID_TOP: usize = 102;
+const ID_AUTO: usize = 103;
+const ID_EXIT: usize = 104;
+
+fn w16(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// ── 全局状态（跨线程） ─────────────────────────────────────────────
+
+static TRAY_TX: std::sync::OnceLock<Sender<TrayMsg>> = std::sync::OnceLock::new();
+static TOPMOST_FLAG: AtomicBool = AtomicBool::new(true);
+static AUTOSTART_FLAG: AtomicBool = AtomicBool::new(true);
+static EXIT_FLAG: AtomicBool = AtomicBool::new(false);
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static TRAY_TIP: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GRAB_DX: AtomicI64 = AtomicI64::new(0);
+static GRAB_DY: AtomicI64 = AtomicI64::new(0);
+// 拖动起点窗口左上角（用于区分“单击”与“真拖动”）
+static DRAG_START_X: AtomicI64 = AtomicI64::new(0);
+static DRAG_START_Y: AtomicI64 = AtomicI64::new(0);
+// 上一次“单击”松手时刻（ms），在拖拽定时器里据此识别双击
+static LAST_CLICK_MS: AtomicU64 = AtomicU64::new(0);
+// 小球状态
+static BALL_MODE: AtomicBool = AtomicBool::new(false);
+
+// 小球直径（逻辑像素，与 ui/app.slint 的 ball-d 一致）
+const BALL_D: f32 = 60.0;
+// 两次单击间隔小于该值（ms）视为双击
+const DBL_CLICK_MS: u64 = 500;
+
+/// 当前时间（ms），仅用于双击间隔比较
+fn now_ms() -> u64 {
+    std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64
+}
+
+enum TrayMsg {
+    ShowHide,
+    ToggleTopmost,
+    ToggleAutostart,
+    Exit,
+}
+
+// 窗口高度常量（与 ui/app.slint 的行高对应）
+const H_EXPANDED: f32 = 319.0; // 标题34 + 主体235 + 底栏26 + 边距24
+const H_COLLAPSED: f32 = 58.0;
+const H_SETTINGS: f32 = 268.0; // 标题34 + 设置面板210 + 边距24
+const W_WINDOW: f32 = 356.0;
+
+/// Basalt 主题橙色（web 版 --accent: #FF7A3D）
+fn accent() -> Color {
+    color(255, 122, 61)
+}
+/// 空闲时的白色数字（web 版 --fg 同款白）
+fn idle_fg() -> Color {
+    color(237, 237, 242)
+}
+
+fn color(r: u8, g: u8, b: u8) -> Color {
+    Color::from_argb_u8(255, r, g, b)
+}
+
+fn get_hwnd(win: &slint::Window) -> isize {
+    let sh = win.window_handle(); // 需要 slint 的 raw-window-handle-06 特性
+    if let Ok(rwh) = sh.window_handle() {
+        if let RawWindowHandle::Win32(h) = rwh.as_raw() {
+            if h.hwnd.get() != 0 {
+                return h.hwnd.get();
+            }
+        }
+    }
+    // winit 后端拿不到句柄时兵底：按窗口标题找（winit 默认用 exe 名做标题）
+    unsafe {
+        ffi::FindWindowW(std::ptr::null(), w16("basalt_mind_rs").as_ptr()) as isize
+    }
+}
+
+/// 窗口是否真的可见。
+/// 注意：Slint 的 is_visible() 只表示组件是否注册（hide/show 生命周期），
+/// 用 winit 原生 hide 隐藏后它仍返回 true，所以必须查 Win32 真实状态。
+fn window_visible() -> bool {
+    let h = MAIN_HWND.load(Ordering::Relaxed);
+    h != 0 && unsafe { ffi::IsWindowVisible(h as *mut c_void) != 0 }
+}
+
+// 去边框：拆掉 WS_CAPTION/THICKFRAME/SYSMENU 等样式 + 重算框架
+fn make_borderless(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        const GWL_STYLE: i32 = -16;
+        const WS_CAPTION: u32 = 0x00C00000;
+        const WS_THICKFRAME: u32 = 0x00040000;
+        const WS_SYSMENU: u32 = 0x00080000;
+        const WS_MINIMIZEBOX: u32 = 0x00020000;
+        const WS_MAXIMIZEBOX: u32 = 0x00010000;
+        let style = ffi::GetWindowLongW(hwnd as *mut c_void, GWL_STYLE) as u32;
+        let new_style = style
+            & !(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
+        ffi::SetWindowLongW(hwnd as *mut c_void, GWL_STYLE, new_style as i32);
+        ffi::SetWindowPos(
+            hwnd as *mut c_void,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            0x0020 | SWP_NOMOVE | SWP_NOSIZE | 0x0004,
+        ); // SWP_FRAMECHANGED | NOMOVE | NOSIZE | NOZORDER
+    }
+}
+
+fn set_topmost(hwnd: isize, on: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let r = ffi::SetWindowPos(
+            hwnd as *mut c_void,
+            if on { HWND_TOPMOST } else { HWND_NOTOPMOST } as *mut c_void,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        dlog(&format!(
+            "set_topmost on={on} ret={r} ex={:08x}",
+            ffi::GetWindowLongW(hwnd as *mut c_void, -20) as u32 // GWL_EXSTYLE
+        ));
+    }
+}
+
+fn apply_size(ui: &MainWindow, show_settings: bool) {
+    if BALL_MODE.load(Ordering::Relaxed) {
+        return; // 小球态尺寸由贴边逻辑接管，不重设窗口
+    }
+    let scale = ui.window().scale_factor();
+    let h_log = if show_settings {
+        H_SETTINGS
+    } else if ui.get_collapsed() {
+        H_COLLAPSED
+    } else {
+        H_EXPANDED
+    };
+    let w = (W_WINDOW * scale) as i32;
+    let h = (h_log * scale) as i32;
+    ui.set_card_h(h_log - 24.0);
+    dlog(&format!("apply_size {w}x{h} card_h={}", ui.get_card_h()));
+    let hwnd = MAIN_HWND.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        return; // 窗口未就绪，首 tick 会补一次
+    }
+    unsafe {
+        ffi::SetWindowPos(
+            hwnd as *mut c_void,
+            std::ptr::null_mut(),
+            0,
+            0,
+            w,
+            h,
+            0x0004 | SWP_NOMOVE | SWP_NOACTIVATE,
+        ); // NOZORDER | NOMOVE | NOACTIVATE
+    }
+}
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if hi < lo { lo } else { v.clamp(lo, hi) }
+}
+
+/// 窗口所在显示器的工作区（扣除任务栏等），物理像素。多屏时跟随窗口就近的显示器。
+fn get_work_area(hwnd: isize) -> Option<ffi::RECT> {
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let mon = ffi::MonitorFromWindow(hwnd as *mut c_void, MONITOR_DEFAULTTONEAREST);
+        if mon.is_null() {
+            return None;
+        }
+        let mut mi = ffi::MONITORINFO {
+            cb_size: std::mem::size_of::<ffi::MONITORINFO>() as u32,
+            rc_monitor: ffi::RECT { l: 0, t: 0, r: 0, b: 0 },
+            rc_work: ffi::RECT { l: 0, t: 0, r: 0, b: 0 },
+            flags: 0,
+        };
+        if ffi::GetMonitorInfoW(mon, &mut mi) == 0 {
+            return None;
+        }
+        Some(mi.rc_work)
+    }
+}
+
+/// 诊断日志（%TEMP%\basaltmind_rs.log）
+fn dlog(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("basaltmind_rs.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(
+            f,
+            "{} {}",
+            chrono::Local::now().format("%H:%M:%S%.3f"),
+            msg
+        );
+    }
+}
+
+fn start_streams(cfg: &Settings, tx: &Sender<StreamMsg>, stops: &mut Vec<Arc<AtomicBool>>) {
+    for s in stops.drain(..) {
+        s.store(true, Ordering::Relaxed);
+    }
+    for is_logs in [false, true] {
+        let stop = Arc::new(AtomicBool::new(false));
+        sse::spawn(
+            cfg.base_url.clone(),
+            cfg.api_key.clone(),
+            tx.clone(),
+            is_logs,
+            stop.clone(),
+        );
+        stops.push(stop);
+    }
+}
+
+// ── 日志 / 状态渲染 ────────────────────────────────────────────────
+
+/// 剥掉引擎日志自带的 "12-13 00:03:40 " 前缀
+fn strip_log_ts(msg: &str) -> String {
+    let b = msg.as_bytes();
+    let ok = b.len() > 15
+        && b[..2].iter().all(|c| c.is_ascii_digit())
+        && b[2] == b'-'
+        && b[3..5].iter().all(|c| c.is_ascii_digit())
+        && b[5] == b' '
+        && b[6..8].iter().all(|c| c.is_ascii_digit())
+        && b[8] == b':'
+        && b[9..11].iter().all(|c| c.is_ascii_digit())
+        && b[11] == b':'
+        && b[12..14].iter().all(|c| c.is_ascii_digit())
+        && b[14] == b' ';
+    if ok {
+        msg[15..].to_string()
+    } else {
+        msg.to_string()
+    }
+}
+
+fn handle_logs(data: &str, ui: &MainWindow, last_log_id: &mut i64) {
+    let Ok(payload) = serde_json::from_str::<state::LogsPayload>(data) else {
+        return;
+    };
+    for ln in payload.lines {
+        if ln.id <= *last_log_id {
+            continue;
+        }
+        *last_log_id = ln.id;
+        if ln.msg.starts_with("live |") {
+            continue; // 每秒心跳太吵
+        }
+        let msg = strip_log_ts(&ln.msg);
+        let time = chrono::Local
+            .timestamp_opt(ln.t as i64, 0)
+            .single()
+            .map(|d| d.format("%H:%M:%S").to_string())
+            .unwrap_or_default();
+        ui.set_log_text(format!("{time}  {msg}").into());
+        ui.set_log_color(match ln.lvl.as_str() {
+            "error" => color(255, 107, 107),
+            "warn" => color(229, 165, 74),
+            _ => color(119, 119, 127),
+        });
+    }
+}
+
+fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::RequestInfo>) {
+    let Ok(snap) = serde_json::from_str::<state::StateSnapshot>(data) else {
+        return;
+    };
+
+    if let Some(r0) = snap.requests.first() {
+        if last_request.as_ref().map(|r| r.id.as_str()) != Some(r0.id.as_str()) {
+            *last_request = Some(r0.clone());
+        }
+    }
+    let last = last_request.clone();
+
+    let busy = snap
+        .live
+        .state
+        .as_deref()
+        .map(|s| s != "idle")
+        .unwrap_or(false)
+        || snap.slots.iter().any(|s| s.is_processing);
+
+    let has_model = !snap.engine.model.is_empty();
+    ui.set_model_text(
+        if has_model {
+            snap.engine.model.clone()
+        } else {
+            "未加载模型".to_string()
+        }
+        .into(),
+    );
+    let mut meta = Vec::new();
+    if has_model {
+        if !snap.engine.quant.is_empty() {
+            meta.push(snap.engine.quant.clone());
+        }
+        if !snap.engine.version.is_empty() {
+            meta.push(format!("v{}", snap.engine.version));
+        }
+    }
+    ui.set_quant_text(meta.join(" · ").into());
+
+    let status = if busy {
+        let mut t = "生成中".to_string();
+        if let Some(p) = &snap.live.phase {
+            if !p.is_empty() {
+                t.push_str(&format!(" · {p}"));
+            }
+        }
+        if snap.live.queued > 0 {
+            t.push_str(&format!(" · 排队 {}", snap.live.queued));
+        }
+        t
+    } else if snap.live.queued > 0 {
+        format!("排队 {}", snap.live.queued)
+    } else {
+        "空闲".to_string()
+    };
+    ui.set_status_text(status.clone().into());
+    ui.set_status_color(if busy {
+        accent()
+    } else {
+        color(132, 132, 143)
+    });
+
+    let decode = snap
+        .live
+        .tok_s
+        .filter(|v| *v > 0.0)
+        .or_else(|| last.as_ref().map(|r| r.decode_tok_s));
+    ui.set_decode_text(
+        decode
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "-".to_string())
+            .into(),
+    );
+    ui.set_decode_hint(
+        if decode.is_none() {
+            "decode t/s".to_string()
+        } else if snap.live.tok_s.map(|v| v > 0.0).unwrap_or(false) {
+            "decode t/s · 实时".to_string()
+        } else {
+            "decode t/s · 上次".to_string()
+        }
+        .into(),
+    );
+    // Basalt 主题：无任务白色，有任务橙色
+    ui.set_decode_color(if busy { accent() } else { idle_fg() });
+    ui.set_prefill_color(if busy { accent() } else { idle_fg() });
+
+    let prefill = snap
+        .live
+        .prefill_tok_s_mean
+        .filter(|v| *v > 0.0)
+        .or_else(|| last.as_ref().and_then(state::compute_prefill));
+    ui.set_prefill_text(
+        prefill
+            .map(|v| format!("{v:.0}"))
+            .unwrap_or_else(|| "-".to_string())
+            .into(),
+    );
+    ui.set_prefill_hint(
+        if prefill.is_none() {
+            "prefill t/s".to_string()
+        } else if snap
+            .live
+            .prefill_tok_s_mean
+            .map(|v| v > 0.0)
+            .unwrap_or(false)
+        {
+            "prefill t/s · 实时".to_string()
+        } else {
+            "prefill t/s · 上次(新token)".to_string()
+        }
+        .into(),
+    );
+
+    let slot = snap.slots.iter().max_by_key(|s| s.ctx_used);
+    ui.set_ctx_text(
+        match slot.filter(|s| s.n_ctx > 0) {
+            Some(s) => format!(
+                "{} / {} · {:.1}%",
+                state::k(s.ctx_used),
+                state::k(s.n_ctx),
+                100.0 * s.ctx_used as f64 / s.n_ctx as f64
+            ),
+            None => "-".to_string(),
+        }
+        .into(),
+    );
+
+    let mut vram = format!("空闲 {} MiB", snap.engine.vram_free_mib);
+    if snap.engine.expert_cache_mib > 0 || snap.engine.ram_experts_mib > 0 {
+        vram.push_str(&format!(
+            " · 专家 {}/{}",
+            state::g(snap.engine.expert_cache_mib),
+            state::g(snap.engine.ram_experts_mib)
+        ));
+    }
+    ui.set_vram_text(vram.into());
+
+    ui.set_gpu_text(
+        match &snap.hardware {
+            Some(hw) if !hw.gpus.is_empty() => hw
+                .gpus
+                .iter()
+                .map(|g| {
+                    // 功耗 / 功耗限制（如 57W / 100W），再温度、占用率
+                    let mut t = format!("{}W", g.power.round() as i64);
+                    if let Some(lim) = g.power_limit.filter(|v| *v > 0.0) {
+                        t.push_str(&format!(" / {}W", lim.round() as i64));
+                    }
+                    t.push_str(&format!(" · {}°C · {}%", g.temp, g.util));
+                    t
+                })
+                .collect::<Vec<_>>()
+                .join(" · "),
+            _ => "-".to_string(),
+        }
+        .into(),
+    );
+
+    ui.set_hit_text(
+        match &last {
+            None => "-".to_string(),
+            Some(r) => {
+                let mut t = format!("前缀 {:.1}%", r.hit_rate * 100.0);
+                if r.drafts_offered > 0 {
+                    t.push_str(&format!(
+                        " · Draft {:.1}% (均 {:.1})",
+                        100.0 * r.drafts_accepted as f64 / r.drafts_offered as f64,
+                        r.draft_len
+                    ));
+                }
+                t
+            }
+        }
+        .into(),
+    );
+
+    ui.set_last_text(
+        match &last {
+            None => "-".to_string(),
+            Some(r) => format!(
+                "{} tok · {:.1}s · {} · TTFT {:.2}s",
+                state::k(r.output_tokens),
+                r.duration_s,
+                r.finish,
+                r.ttft_s
+            ),
+        }
+        .into(),
+    );
+
+    ui.set_totals_text(
+        match &snap.totals {
+            Some(t) => format!(
+                "{} req · in {} · out {} · ${:.2}",
+                t.requests,
+                state::k(t.prompt),
+                state::k(t.written),
+                t.cost_usd
+            ),
+            None => String::new(),
+        }
+        .into(),
+    );
+
+    ui.set_collapsed_decode(
+        decode
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "-".to_string())
+            .into(),
+    );
+    ui.set_collapsed_prefill(
+        prefill
+            .map(|v| format!("{v:.0}"))
+            .unwrap_or_else(|| "-".to_string())
+            .into(),
+    );
+
+    ui.set_dot_color(if busy {
+        accent()
+    } else {
+        color(85, 85, 95)
+    });
+
+    // 托盘悬浮简报：状态 / 速度 / GPU
+    let mut lines = vec![format!("Basalt · {status}")];
+    lines.push(format!(
+        "decode {} · prefill {}",
+        decode.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into()),
+        prefill.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into())
+    ));
+    if let Some(hw) = &snap.hardware {
+        if let Some(g) = hw.gpus.first() {
+            lines.push(format!("GPU {}°C · {}%", g.temp, g.util));
+        }
+    }
+    update_tray_tip(&lines.join("\n"));
+}
+
+// ── 托盘（独立线程 + 隐藏消息窗口） ────────────────────────────────
+
+unsafe extern "system" fn tray_wndproc(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize {
+    if msg == WM_TRAY {
+        let mouse = lp as u32;
+        if mouse == WM_RBUTTONUP {
+            let id = show_tray_menu(hwnd);
+            let m = match id {
+                ID_SHOW => Some(TrayMsg::ShowHide),
+                ID_TOP => Some(TrayMsg::ToggleTopmost),
+                ID_AUTO => Some(TrayMsg::ToggleAutostart),
+                ID_EXIT => Some(TrayMsg::Exit),
+                _ => None,
+            };
+            if let (Some(m), Some(tx)) = (m, TRAY_TX.get()) {
+                let _ = tx.send(m);
+            }
+        } else if mouse == WM_LBUTTONDBLCLK {
+            if let Some(tx) = TRAY_TX.get() {
+                let _ = tx.send(TrayMsg::ShowHide);
+            }
+        }
+        return 0;
+    } else if msg == WM_UPDATE_TIP {
+        let tip = tray_tip();
+        let mut nid = make_nid(hwnd, NIF_TIP);
+        set_tip(&mut nid, &tip);
+        ffi::Shell_NotifyIconW(NIM_MODIFY, &nid);
+        return 0;
+    } else if msg == WM_EXIT_WAKE {
+        return 0; // 消息循环检测到 EXIT_FLAG 后清理托盘图标退出
+    }
+    ffi::DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// 内嵌图标写到临时文件（供 LoadImageW；主线程与托盘线程共用路径）
+fn write_icon_file() -> std::path::PathBuf {
+    let path = std::env::temp_dir().join("basaltmind_rs.ico");
+    if let Err(e) = std::fs::write(&path, ICON_BYTES) {
+        eprintln!("写图标失败: {e}");
+    }
+    path
+}
+
+unsafe fn make_nid(hwnd: *mut c_void, flags: u32) -> ffi::NOTIFYICONDATAW {
+    ffi::NOTIFYICONDATAW {
+        cb_size: std::mem::size_of::<ffi::NOTIFYICONDATAW>() as u32,
+        hwnd,
+        uid: 1,
+        flags,
+        callback_msg: WM_TRAY,
+        hicon: std::ptr::null_mut(),
+        sz_tip: [0; 128],
+        dw_state: 0,
+        dw_state_mask: 0,
+        sz_info: [0; 256],
+        timeout_or_version: 0,
+        sz_info_title: [0; 64],
+        dw_info_flags: 0,
+        guid_item: [0; 4],
+        h_balloon_icon: std::ptr::null_mut(),
+    }
+}
+
+fn set_tip(nid: &mut ffi::NOTIFYICONDATAW, text: &str) {
+    nid.sz_tip = [0; 128];
+    for (i, c) in text.encode_utf16().take(127).enumerate() {
+        nid.sz_tip[i] = c;
+    }
+}
+
+fn tray_tip() -> String {
+    TRAY_TIP
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|s| s.clone())
+        .unwrap_or_default()
+}
+
+/// 更新托盘悬浮提示（内容不变则跳过，避免重复刷新）
+fn update_tray_tip(text: &str) {
+    {
+        let m = TRAY_TIP.get_or_init(|| std::sync::Mutex::new(String::new()));
+        if let Ok(mut s) = m.lock() {
+            if *s == text {
+                return;
+            }
+            *s = text.to_string();
+        }
+    }
+    let h = TRAY_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            ffi::PostMessageW(h as *mut c_void, WM_UPDATE_TIP, 0, 0);
+        }
+    }
+}
+
+unsafe fn show_tray_menu(hwnd: *mut c_void) -> usize {
+    let menu = ffi::CreatePopupMenu();
+    if menu.is_null() {
+        return 0;
+    }
+    let top = if TOPMOST_FLAG.load(Ordering::Relaxed) {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    let auto = if AUTOSTART_FLAG.load(Ordering::Relaxed) {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    let t1 = w16(if window_visible() { "隐藏窗口" } else { "显示窗口" });
+    let t2 = w16("窗口置顶");
+    let t3 = w16("开机自启");
+    let t4 = w16("退出");
+    ffi::AppendMenuW(menu, MF_STRING, ID_SHOW, t1.as_ptr());
+    ffi::AppendMenuW(menu, top, ID_TOP, t2.as_ptr());
+    ffi::AppendMenuW(menu, auto, ID_AUTO, t3.as_ptr());
+    ffi::AppendMenuW(menu, MF_STRING, ID_EXIT, t4.as_ptr());
+    let mut pt = ffi::POINT { x: 0, y: 0 };
+    ffi::GetCursorPos(&mut pt);
+    ffi::SetForegroundWindow(hwnd);
+    let id = ffi::TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        std::ptr::null(),
+    );
+    ffi::DestroyMenu(menu);
+    id as usize
+}
+
+fn spawn_tray(tx: Sender<TrayMsg>, icon_path: std::path::PathBuf) {
+    let _ = TRAY_TX.set(tx);
+    std::thread::spawn(move || unsafe {
+        let inst = ffi::GetModuleHandleW(std::ptr::null());
+        let class = w16("BasaltMindRsTray");
+        let wc = ffi::WNDCLASSEXW {
+            cb_size: std::mem::size_of::<ffi::WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: tray_wndproc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: inst,
+            h_icon: std::ptr::null_mut(),
+            h_cursor: std::ptr::null_mut(),
+            h_br_background: std::ptr::null_mut(),
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: class.as_ptr(),
+            h_icon_sm: std::ptr::null_mut(),
+        };
+        ffi::RegisterClassExW(&wc);
+        let hwnd = ffi::CreateWindowExW(
+            0,
+            class.as_ptr(),
+            class.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE as *mut c_void,
+            std::ptr::null_mut(),
+            inst,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            eprintln!("创建托盘窗口失败");
+            return;
+        }
+
+        TRAY_HWND.store(hwnd as isize, Ordering::Relaxed);
+
+        // 图标：主线程已把内嵌 ico 写到临时文件，这里加载
+        let icon_w = w16(&icon_path.to_string_lossy());
+        let hicon = ffi::LoadImageW(
+            std::ptr::null_mut(),
+            icon_w.as_ptr(),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_LOADFROMFILE | LR_DEFAULTSIZE,
+        );
+
+        let mut nid = make_nid(hwnd, NIF_MESSAGE | NIF_ICON | NIF_TIP);
+        if !hicon.is_null() {
+            nid.hicon = hicon;
+        }
+        set_tip(&mut nid, "BasaltMind · Basalt 悬浮监控");
+
+        let added = ffi::Shell_NotifyIconW(NIM_ADD, &nid);
+        dlog(&format!("tray add ret={added} hicon={}" , if hicon.is_null() { "null" } else { "ok" }));
+
+        let mut msg = ffi::MSG {
+            hwnd: std::ptr::null_mut(),
+            message: 0,
+            w_param: 0,
+            l_param: 0,
+            time: 0,
+            pt: ffi::POINT { x: 0, y: 0 },
+            l_private: 0,
+        };
+        while ffi::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if EXIT_FLAG.load(Ordering::Relaxed) {
+                break;
+            }
+            ffi::TranslateMessage(&msg);
+            ffi::DispatchMessageW(&msg);
+        }
+        ffi::Shell_NotifyIconW(NIM_DELETE, &nid);
+        ffi::DestroyWindow(hwnd);
+    });
+}
+
+// ── 主程序 ────────────────────────────────────────────────────────
+
+/// 诊断模式：`basalt_mind_rs.exe --probe` 写结果到 %TEMP%\basalt_probe.txt 后退出
+fn probe() {
+    let out = std::env::temp_dir().join("basalt_probe.txt");
+    let (tx, rx) = mpsc::channel::<StreamMsg>();
+    let cfg = settings::load();
+    let mut stops = Vec::new();
+    start_streams(&cfg, &tx, &mut stops);
+
+    let ui = MainWindow::new().expect("ui");
+    let _ = ui.window().show();
+    let n_state = Arc::new(AtomicUsize::new(0));
+    let n_logs = Arc::new(AtomicUsize::new(0));
+    let first: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(String::new()));
+    let t0 = Instant::now();
+
+    let tu = ui.as_weak();
+    let (c1, c2, c3) = (n_state.clone(), n_logs.clone(), first.clone());
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+        let Some(ui) = tu.upgrade() else { return };
+        if MAIN_HWND.load(Ordering::Relaxed) == 0 {
+            MAIN_HWND.store(get_hwnd(&ui.window()), Ordering::Relaxed);
+        }
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                StreamMsg::State(s) => {
+                    c1.fetch_add(1, Ordering::Relaxed);
+                    let mut f = c3.lock().unwrap();
+                    if f.is_empty() {
+                        *f = s.chars().take(300).collect();
+                    }
+                }
+                StreamMsg::Logs(_) => {
+                    c2.fetch_add(1, Ordering::Relaxed);
+                }
+                StreamMsg::Conn(_) => {}
+            }
+        }
+        if t0.elapsed() >= Duration::from_secs(5) {
+            let _ = slint::quit_event_loop();
+        }
+    });
+    let _ = slint::run_event_loop();
+    let _ = std::fs::write(
+        &out,
+        format!(
+            "hwnd={} state={} logs={}\nfirst={}\n",
+            MAIN_HWND.load(Ordering::Relaxed),
+            n_state.load(Ordering::Relaxed),
+            n_logs.load(Ordering::Relaxed),
+            first.lock().unwrap()
+        ),
+    );
+    std::process::exit(0);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--probe") {
+        probe();
+        return;
+    }
+    // --min：启动时不弹窗（开机自启走注册表），只驻托盘
+    let start_hidden = args.iter().any(|a| a == "--min");
+    // 单实例
+    unsafe {
+        let name = w16("Local\\BasaltMindRs.SingleInstance");
+        let _mutex = ffi::CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if ffi::GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+    }
+
+    let cfg = settings::load();
+    settings::autostart_apply(cfg.autostart);
+    TOPMOST_FLAG.store(cfg.topmost, Ordering::Relaxed);
+    AUTOSTART_FLAG.store(cfg.autostart, Ordering::Relaxed);
+
+    let ui = MainWindow::new().expect("创建 UI 失败");
+
+    let settings_rc = Rc::new(RefCell::new(cfg));
+    let show_settings = Rc::new(RefCell::new(false));
+    let pending_state: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let last_render: Rc<RefCell<Instant>> = Rc::new(RefCell::new(Instant::now()));
+    let last_request: Rc<RefCell<Option<state::RequestInfo>>> = Rc::new(RefCell::new(None));
+    let mut last_log_id: i64 = 0;
+
+    let (stream_tx, stream_rx) = mpsc::channel::<StreamMsg>();
+    let (tray_tx, tray_rx) = mpsc::channel::<TrayMsg>();
+    let stream_stops: Rc<RefCell<Vec<Arc<AtomicBool>>>> = Rc::new(RefCell::new(Vec::new()));
+    start_streams(&settings_rc.borrow(), &stream_tx, &mut stream_stops.borrow_mut());
+
+    let hwnd0: isize = 0; // 占位：真正句柄在 show() 之后取
+    MAIN_HWND.store(hwnd0, Ordering::Relaxed);
+
+    // 恢复上次位置
+    if let (Some(l), Some(t)) = (settings_rc.borrow().left, settings_rc.borrow().top) {
+        ui.window().set_position(PhysicalPosition::new(l, t));
+    }
+
+    // 初始状态
+    ui.set_collapsed(settings_rc.borrow().collapsed);
+    ui.set_alpha(settings_rc.borrow().opacity as f32);
+    ui.set_top_on(settings_rc.borrow().topmost);
+    apply_size(&ui, false);
+
+    // ── 回调接线 ──
+    ui.on_toggle_topmost({
+        let ui = ui.as_weak();
+        let settings_rc = settings_rc.clone();
+        move || {
+            let mut s = settings_rc.borrow_mut();
+            s.topmost = !s.topmost;
+            settings::save(&s);
+            TOPMOST_FLAG.store(s.topmost, Ordering::Relaxed);
+            set_topmost(MAIN_HWND.load(Ordering::Relaxed), s.topmost);
+            dlog(&format!("cb topmost={}", s.topmost));
+            if let Some(ui) = ui.upgrade() {
+                ui.set_top_on(s.topmost);
+            }
+        }
+    });
+
+    ui.on_toggle_collapse({
+        let ui = ui.as_weak();
+        let settings_rc = settings_rc.clone();
+        let show_settings = show_settings.clone();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            let mut s = settings_rc.borrow_mut();
+            s.collapsed = !s.collapsed;
+            settings::save(&s);
+            let collapsed = s.collapsed;
+            drop(s);
+            ui.set_collapsed(collapsed);
+            dlog(&format!("cb collapsed={collapsed}"));
+            apply_size(&ui, *show_settings.borrow());
+        }
+    });
+
+    ui.on_close_to_tray({
+        let ui = ui.as_weak();
+        let settings_rc = settings_rc.clone();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            let p = ui.window().position();
+            {
+                let mut s = settings_rc.borrow_mut();
+                s.left = Some(p.x);
+                s.top = Some(p.y);
+                settings::save(&s);
+            }
+            // 注意：Slint 的 Window::hide() 会“注销窗口”（释放组件强引用 → 事件循环结束 → 进程退出），
+            // 收进托盘必须用 winit 原生 hide：窗口保持注册，事件循环/定时器继续跑。
+            let ok = ui
+                .window()
+                .with_winit_window(|w| w.set_visible(false))
+                .is_some();
+            dlog(&format!("close-to-tray hidden ok={ok}"));
+        }
+    });
+
+    ui.on_start_drag(move || {
+        let h = MAIN_HWND.load(Ordering::Relaxed);
+        dlog(&format!("cb start-drag hwnd={h}"));
+        if h == 0 {
+            return;
+        }
+        unsafe {
+            let mut pt = ffi::POINT { x: 0, y: 0 };
+            ffi::GetCursorPos(&mut pt);
+            let mut r = ffi::RECT { l: 0, t: 0, r: 0, b: 0 };
+            ffi::GetWindowRect(h as *mut c_void, &mut r);
+            GRAB_DX.store((pt.x - r.l) as i64, Ordering::Relaxed);
+            GRAB_DY.store((pt.y - r.t) as i64, Ordering::Relaxed);
+            DRAG_START_X.store(r.l as i64, Ordering::Relaxed);
+            DRAG_START_Y.store(r.t as i64, Ordering::Relaxed);
+            DRAG_ACTIVE.store(true, Ordering::Relaxed);
+            dlog("drag begin");
+        }
+    });
+
+    ui.on_toggle_settings({
+        let ui = ui.as_weak();
+        let show_settings = show_settings.clone();
+        let settings_rc = settings_rc.clone();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            let v = !*show_settings.borrow();
+            *show_settings.borrow_mut() = v;
+            dlog(&format!("cb settings={v}"));
+            if v {
+                let s = settings_rc.borrow();
+                ui.set_cfg_url(s.base_url.clone().into());
+                ui.set_cfg_key(s.api_key.clone().into());
+                ui.set_cfg_opacity(s.opacity as f32);
+                ui.set_cfg_refresh(s.refresh_ms as f32 / 1000.0);
+                ui.set_cfg_autostart(s.autostart);
+            } else {
+                ui.set_cfg_opacity(settings_rc.borrow().opacity as f32);
+            }
+            ui.set_show_settings(v);
+            apply_size(&ui, v);
+        }
+    });
+
+    ui.on_cancel_settings({
+        let ui = ui.as_weak();
+        let show_settings = show_settings.clone();
+        let settings_rc = settings_rc.clone();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            *show_settings.borrow_mut() = false;
+            ui.set_show_settings(false);
+            ui.set_cfg_opacity(settings_rc.borrow().opacity as f32);
+            apply_size(&ui, false);
+        }
+    });
+
+    ui.on_save_settings({
+        let ui = ui.as_weak();
+        let show_settings = show_settings.clone();
+        let settings_rc = settings_rc.clone();
+        let stream_stops = stream_stops.clone();
+        let stream_tx = stream_tx.clone();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            let url = ui.get_cfg_url().to_string();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return; // 地址无效：保持面板打开
+            }
+            {
+                let mut s = settings_rc.borrow_mut();
+                s.base_url = url.trim_end_matches('/').to_string();
+                s.api_key = ui.get_cfg_key().to_string();
+                s.opacity = ui.get_cfg_opacity() as f64;
+                s.refresh_ms = (ui.get_cfg_refresh() * 1000.0) as i32;
+                s.autostart = ui.get_cfg_autostart();
+                settings::save(&s);
+            }
+            let snap = settings_rc.borrow().clone();
+            AUTOSTART_FLAG.store(snap.autostart, Ordering::Relaxed);
+            settings::autostart_apply(snap.autostart);
+            ui.set_alpha(snap.opacity as f32);
+            start_streams(&snap, &stream_tx, &mut stream_stops.borrow_mut());
+            *show_settings.borrow_mut() = false;
+            ui.set_show_settings(false);
+            apply_size(&ui, false);
+        }
+    });
+
+    // ── UI 定时器：托盘消息 + 流数据 + 节流渲染 ──
+    let timer_ui = ui.as_weak();
+    let timer_settings = settings_rc.clone();
+    let show_settings_tick = show_settings.clone();
+    let timer = Timer::default();
+    timer.start(
+        TimerMode::Repeated,
+        Duration::from_millis(200),
+        move || {
+            let Some(ui) = timer_ui.upgrade() else { return };
+
+            // 事件循环跑起来后原生窗口才就绪：首 tick 取句柄、去边框、置顶（失败下 tick 重试）
+            if MAIN_HWND.load(Ordering::Relaxed) == 0 {
+                let h = get_hwnd(&ui.window());
+                if h != 0 {
+                    MAIN_HWND.store(h, Ordering::Relaxed);
+                    make_borderless(h);
+                    set_topmost(h, timer_settings.borrow().topmost);
+                    // 窗口图标（任务栏/Alt-Tab）
+                    unsafe {
+                        let p = w16(
+                            &std::env::temp_dir()
+                                .join("basaltmind_rs.ico")
+                                .to_string_lossy(),
+                        );
+                        let big = ffi::LoadImageW(
+                            std::ptr::null_mut(),
+                            p.as_ptr(),
+                            IMAGE_ICON,
+                            48,
+                            48,
+                            LR_LOADFROMFILE,
+                        );
+                        let small = ffi::LoadImageW(
+                            std::ptr::null_mut(),
+                            p.as_ptr(),
+                            IMAGE_ICON,
+                            16,
+                            16,
+                            LR_LOADFROMFILE,
+                        );
+                        if !big.is_null() {
+                            ffi::SendMessageW(h as *mut c_void, WM_SETICON, ICON_BIG, big as isize);
+                        }
+                        if !small.is_null() {
+                            ffi::SendMessageW(
+                                h as *mut c_void,
+                                WM_SETICON,
+                                ICON_SMALL,
+                                small as isize,
+                            );
+                        }
+                    }
+                    dlog(&format!(
+                        "first-tick hwnd={h} size={:?} pos={:?} scale={}",
+                        ui.window().size(),
+                        ui.window().position(),
+                        ui.window().scale_factor()
+                    ));
+                    apply_size(&ui, *show_settings_tick.borrow());
+                }
+            }
+
+            static LAST_SEC: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+            let sec = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            if LAST_SEC.load(Ordering::Relaxed) != sec {
+                LAST_SEC.store(sec, Ordering::Relaxed);
+                dlog(&format!(
+                    "tick size={:?} pos={:?}",
+                    ui.window().size(),
+                    ui.window().position()
+                ));
+            }
+
+            while let Ok(m) = tray_rx.try_recv() {
+                match m {
+                    TrayMsg::ShowHide => {
+                        if window_visible() {
+                            let _ = ui.window().with_winit_window(|w| w.set_visible(false));
+                            dlog("tray hide");
+                        } else {
+                            let _ = ui.window().with_winit_window(|w| w.set_visible(true));
+                            // winit set_visible 会按其内部 WindowFlags 走 apply_diff 重算窗口样式，
+                            // to_window_styles() 对顶层窗口总会加回 WS_CAPTION/WS_SYSMENU 等，把启动时
+                            // make_borderless 拆掉的边框又装了回来 → 托盘唤出后出现 Windows 原生标题栏。
+                            // 整条调用链在事件循环线程上是同步的，这里显示后立刻重新去边框即可。
+                            make_borderless(MAIN_HWND.load(Ordering::Relaxed));
+                            // 唤出后恢复置顶（winit show 不保留 z-order）
+                            set_topmost(
+                                MAIN_HWND.load(Ordering::Relaxed),
+                                timer_settings.borrow().topmost,
+                            );
+                            dlog("tray show");
+                        }
+                    }
+                    TrayMsg::ToggleTopmost => {
+                        let mut s = timer_settings.borrow_mut();
+                        s.topmost = !s.topmost;
+                        settings::save(&s);
+                        TOPMOST_FLAG.store(s.topmost, Ordering::Relaxed);
+                        set_topmost(MAIN_HWND.load(Ordering::Relaxed), s.topmost);
+                        ui.set_top_on(s.topmost);
+                    }
+                    TrayMsg::ToggleAutostart => {
+                        let mut s = timer_settings.borrow_mut();
+                        s.autostart = !s.autostart;
+                        settings::save(&s);
+                        AUTOSTART_FLAG.store(s.autostart, Ordering::Relaxed);
+                        settings::autostart_apply(s.autostart);
+                    }
+                    TrayMsg::Exit => {
+                        let p = ui.window().position();
+                        {
+                            let mut s = timer_settings.borrow_mut();
+                            s.left = Some(p.x);
+                            s.top = Some(p.y);
+                            settings::save(&s);
+                        }
+                        EXIT_FLAG.store(true, Ordering::Relaxed);
+                        // 唤醒托盘线程的 GetMessage，让它干净地删掉托盘图标再退出
+                        let th = TRAY_HWND.load(Ordering::Relaxed);
+                        if th != 0 {
+                            unsafe {
+                                ffi::PostMessageW(th as *mut c_void, WM_EXIT_WAKE, 0, 0);
+                            }
+                        }
+                        let _ = slint::quit_event_loop();
+                    }
+                }
+            }
+
+            while let Ok(m) = stream_rx.try_recv() {
+                match m {
+                    StreamMsg::State(s) => *pending_state.borrow_mut() = Some(s),
+                    StreamMsg::Logs(s) => handle_logs(&s, &ui, &mut last_log_id),
+                    StreamMsg::Conn(on) => {
+                        ui.set_conn_text(
+                            if on { "● 已连接" } else { "● 未连接" }.into(),
+                        );
+                        ui.set_conn_color(if on {
+                            color(93, 224, 168)
+                        } else {
+                            color(229, 165, 74)
+                        });
+                        update_tray_tip(if on {
+                            "BasaltMind · 已连接"
+                        } else {
+                            "BasaltMind · 未连接"
+                        });
+                    }
+                }
+            }
+
+            let pending = pending_state.borrow_mut().take();
+            if let Some(data) = pending {
+                let interval =
+                    Duration::from_millis(timer_settings.borrow().refresh_ms.max(100) as u64);
+                if last_render.borrow().elapsed() >= interval {
+                    *last_render.borrow_mut() = Instant::now();
+                    render_state(&data, &ui, &mut *last_request.borrow_mut());
+                } else {
+                    *pending_state.borrow_mut() = Some(data);
+                }
+            }
+        },
+    );
+
+    let icon_path = write_icon_file();
+    spawn_tray(tray_tx, icon_path);
+
+    // 拖动定时器：16ms 轮询光标，拖动期间实时移窗；松手时按就近原则判定贴边收球 / 恢复面板
+    let drag_ui = ui.as_weak();
+    let drag_show_settings = show_settings.clone();
+    let drag_timer = Timer::default();
+    drag_timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+        if !DRAG_ACTIVE.load(Ordering::Relaxed) {
+            return;
+        }
+        let h = MAIN_HWND.load(Ordering::Relaxed);
+        if h == 0 {
+            DRAG_ACTIVE.store(false, Ordering::Relaxed);
+            return;
+        }
+        unsafe {
+            // 左键已松开 → 结束拖动；位移太小视为单击，间隔内再次单击 = 双击
+            if (ffi::GetAsyncKeyState(0x01) as u16 & 0x8000) == 0 {
+                DRAG_ACTIVE.store(false, Ordering::Relaxed);
+                let mut r = ffi::RECT { l: 0, t: 0, r: 0, b: 0 };
+                ffi::GetWindowRect(h as *mut c_void, &mut r);
+                let moved = (r.l as i64 - DRAG_START_X.load(Ordering::Relaxed)).abs()
+                    + (r.t as i64 - DRAG_START_Y.load(Ordering::Relaxed)).abs()
+                    >= 6;
+                if moved {
+                    LAST_CLICK_MS.store(0, Ordering::Relaxed); // 真拖动，取消双击计数
+                } else if let Some(ui) = drag_ui.upgrade() {
+                    // 未位移 = 单击；与上次单击间隔内再单击即双击（Win32 轮询比 winit double-clicked 可靠）
+                    let now = now_ms();
+                    let prev = LAST_CLICK_MS.swap(0, Ordering::Relaxed);
+                    if prev != 0 && now.saturating_sub(prev) <= DBL_CLICK_MS {
+                        let mut pt = ffi::POINT { x: 0, y: 0 };
+                        ffi::GetCursorPos(&mut pt);
+                        dlog(&format!("dbl-click at ({},{})", pt.x, pt.y));
+                        if BALL_MODE.load(Ordering::Relaxed) {
+                            // 球 → 折叠 bar：就地展开；水平方向靠边时向内挪动让 bar 完整显示，上下不处理
+                            BALL_MODE.store(false, Ordering::Relaxed);
+                            ui.set_in_ball(false);
+                            ui.set_collapsed(true);
+                            let scale = ui.window().scale_factor();
+                            let pw = (W_WINDOW * scale) as i32;
+                            let ph = (H_COLLAPSED * scale) as i32;
+                            ui.set_card_h(H_COLLAPSED - 24.0);
+                            let mut br = ffi::RECT { l: 0, t: 0, r: 0, b: 0 };
+                            ffi::GetWindowRect(h as *mut c_void, &mut br);
+                            let work =
+                                get_work_area(h).unwrap_or(ffi::RECT { l: 0, t: 0, r: 0, b: 0 });
+                            let x = clamp_i32(br.l, work.l, work.r - pw);
+                            let y = br.t; // 上下不需要处理
+                            ffi::SetWindowPos(
+                                h as *mut c_void,
+                                std::ptr::null_mut(),
+                                x,
+                                y,
+                                pw,
+                                ph,
+                                0x0004 | 0x0010,
+                            );
+                            dlog(&format!(
+                                "ball->bar in-place pos=({x},{y}) ball=({},{})",
+                                br.l, br.t
+                            ));
+                        } else if ui.get_collapsed() {
+                            // 折叠 → 球：球心放在双击点
+                            let scale = ui.window().scale_factor();
+                            let bw = (BALL_D * scale) as i32;
+                            let bh = (BALL_D * scale) as i32;
+                            let work =
+                                get_work_area(h).unwrap_or(ffi::RECT { l: 0, t: 0, r: 0, b: 0 });
+                            let x = clamp_i32(pt.x - bw / 2, work.l, work.r - bw);
+                            let y = clamp_i32(pt.y - bh / 2, work.t, work.b - bh);
+                            ffi::SetWindowPos(
+                                h as *mut c_void,
+                                std::ptr::null_mut(),
+                                x,
+                                y,
+                                bw,
+                                bh,
+                                0x0004 | 0x0010,
+                            );
+                            BALL_MODE.store(true, Ordering::Relaxed);
+                            ui.set_in_ball(true);
+                            dlog(&format!("bar->ball pos=({x},{y})"));
+                        } else {
+                            // 展开 → 折叠
+                            *drag_show_settings.borrow_mut() = false;
+                            ui.set_show_settings(false);
+                            ui.set_collapsed(true);
+                            apply_size(&ui, false);
+                            dlog("expand->collapse");
+                        }
+                    } else {
+                        LAST_CLICK_MS.store(now, Ordering::Relaxed);
+                    }
+                }
+                return;
+            }
+            let mut pt = ffi::POINT { x: 0, y: 0 };
+            ffi::GetCursorPos(&mut pt);
+            let x = pt.x - GRAB_DX.load(Ordering::Relaxed) as i32;
+            let y = pt.y - GRAB_DY.load(Ordering::Relaxed) as i32;
+            ffi::SetWindowPos(
+                h as *mut c_void,
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | 0x0004,
+            );
+        }
+    });
+
+    if start_hidden {
+        dlog("start hidden (--min)");
+    } else {
+        ui.window().show().expect("显示窗口失败");
+    }
+    slint::run_event_loop().expect("事件循环失败");
+}

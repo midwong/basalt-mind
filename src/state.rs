@@ -1,0 +1,119 @@
+use serde::Deserialize;
+
+// ── GET /api/state/stream 的 data 结构 ──────────────────────────────
+
+#[derive(Deserialize, Default, Clone)]
+pub struct StateSnapshot {
+    #[serde(default)] pub slots: Vec<SlotInfo>,
+    #[serde(default)] pub engine: EngineInfo,
+    #[serde(default)] pub live: LiveInfo,
+    #[serde(default)] pub requests: Vec<RequestInfo>,
+    #[serde(default)] pub totals: Option<TotalsInfo>,
+    #[serde(default)] pub hardware: Option<HardwareInfo>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct SlotInfo {
+    #[serde(default)] pub is_processing: bool,
+    #[serde(default)] pub ctx_used: i64,
+    #[serde(default, rename = "n_ctx")] pub n_ctx: i64,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct EngineInfo {
+    #[serde(default)] pub model: String,
+    #[serde(default)] pub version: String,
+    #[serde(default)] pub quant: String,
+    #[serde(default, rename = "vram_free_mib")] pub vram_free_mib: i64,
+    #[serde(default, rename = "expert_cache_mib")] pub expert_cache_mib: i64,
+    #[serde(default, rename = "ram_experts_mib")] pub ram_experts_mib: i64,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct LiveInfo {
+    #[serde(default)] pub state: Option<String>,
+    #[serde(default)] pub queued: i32,
+    #[serde(default)] pub tok_s: Option<f64>,
+    #[serde(default)] pub phase: Option<String>,
+    #[serde(default, rename = "prefill_tok_s_mean")] pub prefill_tok_s_mean: Option<f64>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct RequestInfo {
+    #[serde(default)] pub id: String,
+    #[serde(default)] pub finish: String,
+    #[serde(default, rename = "duration_s")] pub duration_s: f64,
+    #[serde(default, rename = "prompt_tokens")] pub prompt_tokens: i64,
+    #[serde(default)] pub reused: Option<i64>,
+    #[serde(default, rename = "output_tokens")] pub output_tokens: i64,
+    #[serde(default, rename = "prompt_ms")] pub prompt_ms: f64,
+    #[serde(default, rename = "decode_tok_s")] pub decode_tok_s: f64,
+    #[serde(default, rename = "hit_rate")] pub hit_rate: f64,
+    #[serde(default, rename = "drafts_offered")] pub drafts_offered: i64,
+    #[serde(default, rename = "drafts_accepted")] pub drafts_accepted: i64,
+    #[serde(default, rename = "ttft_s")] pub ttft_s: f64,
+    #[serde(default, rename = "draft_len")] pub draft_len: f64,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct TotalsInfo {
+    #[serde(default)] pub requests: i64,
+    #[serde(default)] pub prompt: i64,
+    #[serde(default)] pub written: i64, // web 端把它当 output 展示
+    #[serde(default)] pub cost_usd: f64,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct HardwareInfo {
+    #[serde(default)] pub gpus: Vec<GpuInfo>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct GpuInfo {
+    #[serde(default)] pub util: i32,
+    #[serde(default)] pub temp: i32,
+    #[serde(default)] pub power: f64,
+    #[serde(default)] pub power_limit: Option<f64>,
+}
+
+// ── GET /api/logs/stream 的 data 结构 ──────────────────────────────
+
+#[derive(Deserialize, Default)]
+pub struct LogsPayload {
+    #[serde(default)] pub lines: Vec<LogLine>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct LogLine {
+    #[serde(default)] pub id: i64,
+    #[serde(default)] pub t: f64,
+    #[serde(default)] pub lvl: String,
+    #[serde(default)] pub msg: String,
+}
+
+/// 新 token 的预填充速度 = (prompt - reused) / prompt_ms
+pub fn compute_prefill(r: &RequestInfo) -> Option<f64> {
+    if r.prompt_ms <= 0.0 {
+        return None;
+    }
+    let fresh = r.prompt_tokens - r.reused.unwrap_or(0);
+    if fresh > 0 {
+        Some(fresh as f64 / (r.prompt_ms as f64 / 1000.0))
+    } else {
+        None
+    }
+}
+
+pub fn k(v: i64) -> String {
+    if v >= 1_000_000 {
+        format!("{:.1}M", v as f64 / 1_000_000.0).replace(".0M", "M")
+    } else if v >= 1_000 {
+        format!("{:.1}K", v as f64 / 1_000.0).replace(".0K", "K")
+    } else {
+        v.to_string()
+    }
+}
+
+pub fn g(mib: i64) -> String {
+    format!("{:.1}G", mib as f64 / 1024.0)
+}

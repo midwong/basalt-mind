@@ -1,0 +1,29 @@
+[package]
+name = "basalt_mind_rs"
+version = "0.1.0"
+edition = "2021"
+
+[build-dependencies]
+slint-build = "1.19"
+winres = "0.1"
+
+[dependencies]
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-software",
+    "raw-window-handle-06",
+    "unstable-winit-030",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winreg = "0.56"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+raw-window-handle = "0.6"
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true
+panic = "abort"

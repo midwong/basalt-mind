@@ -1,0 +1,542 @@
+// BasaltMind-rs 悬浮监控 UI —— 复刻 WPF 版的全部功能。
+// 窗口高度由 Rust 侧按折叠/展开/设置三种状态 set_size 切换。
+
+component StatRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <color> value-color: #E6E6EC;
+    in property <bool> value-bold: false;
+    height: 20px;
+    spacing: 10px;
+    Text {
+        text: root.label;
+        width: 48px;
+        color: #84848F;
+        font-size: 11px;
+        vertical-alignment: center;
+    }
+    Text {
+        text: root.value;
+        color: root.value-color;
+        font-size: 12px;
+        font-weight: root.value-bold ? 700 : 400;
+        vertical-alignment: center;
+    }
+}
+
+component IconButton inherits Rectangle {
+    in property <string> glyph;
+    in property <bool> on: true;
+    callback activated();
+    width: 28px;
+    height: 24px;
+    border-radius: 6px;
+    opacity: root.on ? 1.0 : 0.35;
+    background: ta.has-hover ? #FFFFFF26 : transparent;
+    Text {
+        text: root.glyph;
+        color: #C8C8D2;
+        // Segoe MDL2 Assets 单色线性图标（苹果风格），不再用彩色 emoji
+        font-family: "Segoe MDL2 Assets";
+        font-size: 14px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: 100%;
+        height: 100%;
+    }
+    ta := TouchArea {
+        clicked => { root.activated(); }
+    }
+}
+
+component SmallBtn inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    callback activated();
+    width: 64px;
+    height: 30px;
+    border-radius: 7px;
+    background: root.primary ? #2A2A36 : #22222C;
+    border-width: root.primary ? 0px : 1px;
+    border-color: #FFFFFF30;
+    Text {
+        text: root.text;
+        color: #EDEDF2;
+        font-size: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: 100%;
+        height: 100%;
+    }
+    TouchArea {
+        clicked => { root.activated(); }
+    }
+}
+
+export component MainWindow inherits Window {
+    width: 356px;
+    height: 319px;
+    background: transparent;
+
+    // ── 数据（Rust 侧写入，已格式化） ──
+    in property <string> model-text: "-";
+    in property <string> quant-text: "";
+    in property <string> status-text: "连接中…";
+    in property <color> status-color: #84848F;
+    in property <string> decode-text: "-";
+    in property <string> decode-hint: "decode t/s";
+    in property <string> prefill-text: "-";
+    in property <string> prefill-hint: "prefill t/s";
+    in property <string> ctx-text: "-";
+    in property <string> vram-text: "-";
+    in property <string> gpu-text: "-";
+    in property <string> hit-text: "-";
+    in property <string> last-text: "-";
+    in property <string> log-text: "";
+    in property <color> log-color: #77777F;
+    in property <string> conn-text: "● 连接中…";
+    in property <color> conn-color: #84848F;
+    in property <string> totals-text: "";
+    in property <string> collapsed-decode: "-";
+    in property <string> collapsed-prefill: "-";
+    in property <color> dot-color: #55555F;
+    // Basalt 主题：空闲白色、有任务橙色（Rust 侧按忙闲写入）
+    in property <color> decode-color: #EDEDF2;
+    in property <color> prefill-color: #EDEDF2;
+
+    // ── 小球状态：拖到屏幕边缘就近收缩成一个球 ──
+    in property <bool> in-ball: false;
+    in property <length> ball-d: 60px; // 与 Rust 侧 BALL_D 保持一致
+
+    // ── 窗口状态 ──
+    in property <bool> collapsed: false;
+    in property <bool> show-settings: false;
+    in property <bool> top-on: true;
+    in property <float> alpha: 0.7; // 整卡不透明度（复刻 WPF 的 Opacity）
+    in property <length> card-h: 317px; // Rust 侧随窗口尺寸同步（原生 resize 不回写根 height）
+
+    // ── 设置表单（in-out：Rust 侧要读写） ──
+    in-out property <string> cfg-url: "http://127.0.0.1:8080";
+    in-out property <string> cfg-key: "";
+    in-out property <float> cfg-opacity: 0.7;
+    in-out property <float> cfg-refresh: 1.0;
+    in-out property <bool> cfg-autostart: false;
+
+    // ── 回调（Rust 侧实现） ──
+    callback toggle-topmost();
+    callback toggle-collapse();
+    callback close-to-tray();
+    callback toggle-settings();
+    callback save-settings();
+    callback cancel-settings();
+    callback start-drag();
+
+    if !root.in-ball : card := Rectangle {
+        x: 12px;
+        y: 12px;
+        width: parent.width - 24px;
+        height: root.card-h;
+        background: #15151CF2;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: #FFFFFF30;
+        // 设置面板打开时滑块实时预览透明度
+        opacity: root.show-settings ? root.cfg-opacity : root.alpha;
+
+        VerticalLayout {
+            // ═══ 标题栏（空白处按下 = 拖动窗口） ═══
+            Rectangle {
+                height: 34px;
+                TouchArea {
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) { root.start-drag(); }
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 8px;
+                    // 上下各留 5px：子元素高度被约束为 24px 并下移，
+                    // 使文字（拉伸后居中）与 24px 高的按钮中心一致（都落在标题栏垂直中线上）
+                    padding-top: 5px;
+                    padding-bottom: 5px;
+                    spacing: 6px;
+
+                    Text {
+                        text: "●";
+                        color: root.dot-color;
+                        font-size: 10px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Basalt";
+                        color: #EDEDF2;
+                        font-size: 13px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    // 折叠态速度条（if 控制流：不折叠时不占布局空间）
+                    if root.collapsed : HorizontalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: root.collapsed-decode;
+                            color: root.decode-color;
+                            font-size: 12px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: " / ";
+                            color: #84848F;
+                            font-size: 10px;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.collapsed-prefill;
+                            color: root.prefill-color;
+                            font-size: 12px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: " t/s";
+                            color: #84848F;
+                            font-size: 10px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Rectangle { } // 弹簧
+                    IconButton {
+                        glyph: "\u{E713}"; // 设置
+                        activated => { root.toggle-settings(); }
+                    }
+                    IconButton {
+                        on: root.top-on;
+                        glyph: "\u{E718}"; // 图钉
+                        activated => { root.toggle-topmost(); }
+                    }
+                    IconButton {
+                        glyph: root.collapsed ? "\u{E70E}" : "\u{E70D}"; // 折收/展开 人字形箭头
+                        activated => { root.toggle-collapse(); }
+                    }
+                    IconButton {
+                        glyph: "\u{E711}"; // 关闭
+                        activated => { root.close-to-tray(); }
+                    }
+                }
+            }
+
+            // ═══ 主体（if 控制流：隐藏时不占布局空间） ═══
+            if !root.collapsed && !root.show-settings : VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-bottom: 8px;
+                spacing: 0px;
+
+                StatRow { label: "模型"; value: root.model-text; value-bold: true; }
+                StatRow { label: "状态"; value: root.status-text; value-color: root.status-color; }
+
+                // 速度大数字
+                HorizontalLayout {
+                    height: 56px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        spacing: 0px;
+                        Text {
+                            text: root.decode-text;
+                            color: root.decode-color;
+                            font-size: 22px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: root.decode-hint;
+                            color: #84848F;
+                            font-size: 10px;
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 0px;
+                        Text {
+                            text: root.prefill-text;
+                            color: root.prefill-color;
+                            font-size: 22px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: root.prefill-hint;
+                            color: #84848F;
+                            font-size: 10px;
+                        }
+                    }
+                }
+
+                StatRow { label: "上下文"; value: root.ctx-text; }
+                StatRow { label: "显存"; value: root.vram-text; }
+                StatRow { label: "GPU"; value: root.gpu-text; }
+                StatRow { label: "命中"; value: root.hit-text; }
+                StatRow { label: "上次"; value: root.last-text; }
+
+                Rectangle { height: 11px; Rectangle { y: 5px; height: 1px; background: #FFFFFF1F; } }
+
+                Text {
+                    text: root.log-text;
+                    color: root.log-color;
+                    font-size: 10px;
+                    height: 20px;
+                    vertical-alignment: center;
+                }
+            }
+
+            // ═══ 设置面板 ═══
+            if root.show-settings : VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-bottom: 6px;
+                spacing: 4px;
+
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: 8px;
+                    Text { text: "服务地址"; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
+                    Rectangle {
+                        background: #FFFFFF1F;
+                        border-radius: 6px;
+                        TextInput {
+                            text: root.cfg-url;
+                            color: #EDEDF2;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            height: 100%;
+                            // TextInput 无 padding 属性，用固定内边距让文字不贴边
+                            x: 8px;
+                            width: parent.width - 16px;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: 8px;
+                    Text { text: "API 密钥"; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
+                    Rectangle {
+                        background: #FFFFFF1F;
+                        border-radius: 6px;
+                        TextInput {
+                            text: root.cfg-key;
+                            color: #EDEDF2;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            height: 100%;
+                            x: 8px;
+                            width: parent.width - 16px;
+                        }
+                    }
+                }
+
+                // 透明度滑块（自绘）
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 8px;
+                    Text { text: "透明度"; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
+                    op-slider := Rectangle {
+                        height: 20px;
+                        Rectangle { // 轨道
+                            x: 7px;
+                            y: 8px;
+                            width: parent.width - 14px;
+                            height: 4px;
+                            border-radius: 2px;
+                            background: #3A3A48;
+                        }
+                        Rectangle { // 已填
+                            x: 7px;
+                            y: 8px;
+                            height: 4px;
+                            border-radius: 2px;
+                            background: #5DE0A8;
+                            width: max(0px, (parent.width - 14px) * (root.cfg-opacity - 0.3) / 0.7);
+                        }
+                        Rectangle { // 手柄
+                            y: 3px;
+                            width: 14px;
+                            height: 14px;
+                            border-radius: 7px;
+                            background: #EDEDF2;
+                            x: max(0px, min(op-slider.width - 14px, (op-slider.width - 14px) * (root.cfg-opacity - 0.3) / 0.7));
+                        }
+                        op-ta := TouchArea {
+                            pointer-event(ev) => {
+                                // 仅左键按下时赋值；move 事件悬停也会触发，不能用
+                                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                    root.cfg-opacity = 0.3 + 0.7 * Math.max(0, Math.min(1, (op-ta.mouse-x - 7px) / (op-slider.width - 14px)));
+                                }
+                            }
+                            // moved 仅在按住鼠标拖动时触发
+                            moved => {
+                                root.cfg-opacity = 0.3 + 0.7 * Math.max(0, Math.min(1, (op-ta.mouse-x - 7px) / (op-slider.width - 14px)));
+                            }
+                        }
+                    }
+                    Text {
+                        text: "\{Math.round(root.cfg-opacity * 100)}%";
+                        width: 40px;
+                        color: #C8C8D2;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                    }
+                }
+
+                // 刷新间隔滑块（自绘）
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 8px;
+                    Text { text: "刷新间隔"; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
+                    rf-slider := Rectangle {
+                        height: 20px;
+                        Rectangle { // 轨道
+                            x: 7px;
+                            y: 8px;
+                            width: parent.width - 14px;
+                            height: 4px;
+                            border-radius: 2px;
+                            background: #3A3A48;
+                        }
+                        Rectangle { // 已填
+                            x: 7px;
+                            y: 8px;
+                            height: 4px;
+                            border-radius: 2px;
+                            background: #6FB7FF;
+                            width: max(0px, (parent.width - 14px) * (root.cfg-refresh - 0.5) / 3.5);
+                        }
+                        Rectangle { // 手柄
+                            y: 3px;
+                            width: 14px;
+                            height: 14px;
+                            border-radius: 7px;
+                            background: #EDEDF2;
+                            x: max(0px, min(rf-slider.width - 14px, (rf-slider.width - 14px) * (root.cfg-refresh - 0.5) / 3.5));
+                        }
+                        rf-ta := TouchArea {
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                    root.cfg-refresh = 0.5 + 3.5 * Math.max(0, Math.min(1, (rf-ta.mouse-x - 7px) / (rf-slider.width - 14px)));
+                                }
+                            }
+                            moved => {
+                                root.cfg-refresh = 0.5 + 3.5 * Math.max(0, Math.min(1, (rf-ta.mouse-x - 7px) / (rf-slider.width - 14px)));
+                            }
+                        }
+                    }
+                    Text {
+                        text: "\{Math.round(root.cfg-refresh * 10) / 10}s";
+                        width: 40px;
+                        color: #C8C8D2;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 8px;
+                    Text { text: "开机自启"; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
+                    Rectangle {
+                        Rectangle { // 轨道
+                            y: 5px;
+                            width: 36px;
+                            height: 18px;
+                            border-radius: 9px;
+                            background: root.cfg-autostart ? #FF7A3D : #3A3A48;
+                            Rectangle { // 手柄
+                                y: 2px;
+                                width: 14px;
+                                height: 14px;
+                                border-radius: 7px;
+                                background: #EDEDF2;
+                                x: root.cfg-autostart ? 20px : 2px;
+                            }
+                        }
+                        TouchArea {
+                            clicked => { root.cfg-autostart = !root.cfg-autostart; }
+                        }
+                    }
+                    Text {
+                        text: root.cfg-autostart ? "已开启" : "已关闭";
+                        width: 40px;
+                        color: #C8C8D2;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 36px;
+                    spacing: 8px;
+                    Rectangle { } // 弹簧
+                    SmallBtn { text: "取消"; activated => { root.cancel-settings(); } }
+                    SmallBtn { text: "保存"; primary: true; activated => { root.save-settings(); } }
+                }
+            }
+
+            // ═══ 底栏 ═══
+            if !root.collapsed && !root.show-settings : HorizontalLayout {
+                height: 26px;
+                padding-left: 14px;
+                padding-right: 14px;
+                Text {
+                    text: root.conn-text;
+                    color: root.conn-color;
+                    font-size: 10px;
+                    vertical-alignment: center;
+                }
+                Rectangle { } // 弹簧
+                Text {
+                    text: root.totals-text;
+                    color: #55555F;
+                    font-size: 10px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    // ═══ 小球态：双击标题区/球 触发状态循环（展开→折叠→球→折叠）═══
+    // 径向渐变：由中心向边缘透明度递增（中间最不透明、边缘透明），
+    // 中间只显示 Decode 速度，沿用 Basalt 橙（忙）/ 白（闲）逻辑。
+    if root.in-ball : Rectangle {
+        // 显式钉在左上角：根窗口尺寸偶滞后于原生窗口时，渲染器取左上角区域，
+        // 球在 (0,0) 才能恰好填满窗口（不设 x/y 会被居中而只露一角）。
+        x: 0;
+        y: 0;
+        width: root.ball-d;
+        height: root.ball-d;
+        opacity: root.alpha;
+        // 径向渐变：中心稍亮、向边缘平滑变暗并渐透明，形成柔和球体感；
+        // 不加白色轮廓光，靠中心灰调与深色背景区分，保持精致。
+        background: @radial-gradient(
+            circle root.ball-d / 2,
+            #42424E 0%,
+            #2A2A33 55%,
+            #1E1E26 80%,
+            #1E1E2600 100%
+        );
+        Text {
+            text: root.decode-text;
+            color: root.decode-color;
+            font-size: 12px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            width: 100%;
+            height: 100%;
+        }
+        TouchArea {
+            pointer-event(ev) => {
+                // 按住 = 拖动；双击（Rust 侧判定）→ 变回折叠 bar
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) { root.start-drag(); }
+            }
+        }
+    }
+}
