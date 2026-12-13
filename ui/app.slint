@@ -1,6 +1,12 @@
 // BasaltMind-rs 悬浮监控 UI —— 复刻 WPF 版的全部功能。
 // 窗口高度由 Rust 侧按折叠/展开/设置三种状态 set_size 切换。
 
+// 模态徽章（text/image/audio 等）：标签文字 + 主题色
+struct ModalityTag {
+    label: string,
+    color: color,
+}
+
 component StatRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> value;
@@ -81,8 +87,7 @@ export component MainWindow inherits Window {
     // ── 数据（Rust 侧写入，已格式化） ──
     in property <string> model-text: "-";
     in property <string> quant-text: "";
-    in property <string> modality-text: "";
-    in property <color> modality-color: #84A0DE;
+    in property <[ModalityTag]> modality-tags: [];
     in property <string> spec-text: "";
     in property <string> status-text: "连接中…";
     in property <color> status-color: #84848F;
@@ -90,13 +95,14 @@ export component MainWindow inherits Window {
     in property <string> decode-hint: "decode t/s";
     in property <string> prefill-text: "-";
     in property <string> prefill-hint: "prefill t/s";
-    in property <string> ctx-text: "-";
     in property <string> vram-text: "-";
+    in property <string> ram-text: "-";
     in property <string> gpu-text: "-";
     in property <string> log-text: "";
     in property <color> log-color: #77777F;
-    in property <string> conn-text: "● 连接中…";
-    in property <color> conn-color: #84848F;
+    in property <string> conn-text: "连接中…"; // 连接状态辅助文本：未连接 / 连接中… / 已连接
+    in property <image> conn-img; // 连接状态链路图（Rust 侧 CPU 光栅化：左节点—连接线—右节点）
+    in property <color> conn-color: #2F6FED; // 辅助文本颜色（随状态：灰/蓝/绿）
     in property <string> totals-text: "";
     in property <string> collapsed-decode: "-";
     in property <string> collapsed-prefill: "-";
@@ -106,8 +112,10 @@ export component MainWindow inherits Window {
     in property <color> prefill-color: #EDEDF2;
     // decode 趋势图（Rust 侧 CPU 光栅化生成）
     in property <image> decode-chart;
-    // 上下文进度条
-    in property <float> ctx-frac: 0.0;
+    // 上下文圆环（Rust 侧 CPU 光栅化）+ 中心文字（used/total 换行 百分比）
+    in property <image> ctx-ring;
+    in property <string> ctx-line1: "-";
+    in property <string> ctx-line2: "";
     in property <color> ctx-color: #6EA0DC;
     // GPU 温度迷你趋势线
     in property <image> temp-chart;
@@ -254,14 +262,14 @@ export component MainWindow inherits Window {
                             text: root.quant-text; color: #8B93A7; font-size: 10px;
                             overflow: elide; width: 60px; vertical-alignment: center;
                         }
-                        if root.modality-text != "" : Rectangle {
+                        for tag in root.modality-tags : Rectangle {
                             background: #FFFFFF14;
                             border-radius: 4px;
                             height: 14px;
                             width: 30px;
                             Text {
-                                text: root.modality-text;
-                                color: root.modality-color;
+                                text: tag.label;
+                                color: tag.color;
                                 font-size: 9px;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
@@ -271,7 +279,7 @@ export component MainWindow inherits Window {
                         }
                         Text {
                             text: root.spec-text; color: #84848F; font-size: 10px;
-                            overflow: elide; width: parent.width - 96px; vertical-alignment: center;
+                            overflow: elide; vertical-alignment: center;
                         }
                     }
                 }
@@ -319,44 +327,53 @@ export component MainWindow inherits Window {
                         width: 100%;
                         height: 100%;
                     }
-                    Text {
-                        text: "decode t/s · 趋势";
-                        color: #FFFFFF40;
-                        font-size: 9px;
-                        x: parent.width - 84px;
-                        y: 0px;
-                    }
                 }
 
-                // 上下文进度条（颜色随占用变暖）
-                Rectangle {
-                    height: 20px;
-                    Text { text: "上下文"; x: 0px; y: 3px; width: 48px; height: 14px; color: #84848F; font-size: 11px; vertical-alignment: center; }
+                // 上下文圆环 + 右侧显存/GPU
+                HorizontalLayout {
+                    height: 64px;
+                    spacing: 12px;
+                    // 圆环：中心显示 used/total 换行 百分比
                     Rectangle {
-                        x: 52px; y: 7px; width: parent.width - 176px; height: 6px;
-                        background: #FFFFFF1F; border-radius: 3px;
-                        Rectangle {
-                            width: parent.width * root.ctx-frac;
-                            height: 100%; border-radius: 3px; background: root.ctx-color;
-                            animate width { duration: 250ms; }
+                        width: 64px;
+                        height: 64px;
+                        Image { source: root.ctx-ring; width: 100%; height: 100%; }
+                        Text {
+                            text: root.ctx-line1;
+                            color: #E6E6EC; font-size: 8px; font-weight: 700;
+                            horizontal-alignment: center; vertical-alignment: center;
+                            width: 100%; height: 13px; y: 22px;
+                        }
+                        Text {
+                            text: root.ctx-line2;
+                            color: root.ctx-color; font-size: 9px;
+                            horizontal-alignment: center; vertical-alignment: center;
+                            width: 100%; height: 13px; y: 35px;
                         }
                     }
-                    Text { text: root.ctx-text; x: parent.width - 120px; y: 3px; width: 120px; height: 14px; color: #84848F; font-size: 10px; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
-                }
-
-                StatRow { label: "显存"; value: root.vram-text; }
-
-                // GPU 行 + 右侧温度迷你趋势线
-                Rectangle {
-                    height: 20px;
-                    Text { text: "GPU"; x: 0px; y: 3px; width: 34px; height: 14px; color: #84848F; font-size: 11px; vertical-alignment: center; }
-                    Text { text: root.gpu-text; x: 38px; y: 3px; width: parent.width - 40px; height: 14px; color: #84848F; font-size: 10px; vertical-alignment: center; overflow: elide; }
-                }
-
-                // GPU 温度趋势：细条全宽迷你线（颜色表达温度状态）
-                Rectangle {
-                    height: 7px;
-                    Image { source: root.temp-chart; width: 100%; height: 100%; }
+                    // 右侧：显存 / GPU / 温度趋势
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 3px;
+                        HorizontalLayout {
+                            height: 18px;
+                            spacing: 6px;
+                            Text { text: "显存"; width: 32px; color: #84848F; font-size: 10px; vertical-alignment: center; }
+                            Text { text: root.vram-text; color: #84848F; font-size: 10px; vertical-alignment: center; overflow: elide; }
+                            Text { text: "内存"; width: 32px; color: #84848F; font-size: 10px; vertical-alignment: center; }
+                            Text { text: root.ram-text; color: #84848F; font-size: 10px; vertical-alignment: center; overflow: elide; }
+                        }
+                        HorizontalLayout {
+                            height: 18px;
+                            spacing: 6px;
+                            Text { text: "GPU"; width: 32px; color: #84848F; font-size: 10px; vertical-alignment: center; }
+                            Text { text: root.gpu-text; color: #84848F; font-size: 10px; vertical-alignment: center; overflow: elide; }
+                        }
+                        Rectangle {
+                            height: 14px;
+                            Image { source: root.temp-chart; width: 100%; height: 100%; }
+                        }
+                    }
                 }
 
                 Rectangle { height: 11px; Rectangle { y: 5px; height: 1px; background: #FFFFFF1F; } }
@@ -569,6 +586,13 @@ export component MainWindow inherits Window {
                 height: 26px;
                 padding-left: 14px;
                 padding-right: 14px;
+                spacing: 5px;
+                // 连接状态：链路图（左节点—连接线—右节点，三态同构）+ 辅助文本
+                Rectangle {
+                    width: 28px;
+                    height: 100%;
+                    Image { source: root.conn-img; width: 100%; height: 100%; }
+                }
                 Text {
                     text: root.conn-text;
                     color: root.conn-color;

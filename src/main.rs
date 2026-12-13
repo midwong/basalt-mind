@@ -238,6 +238,15 @@ static DRAG_START_Y: AtomicI64 = AtomicI64::new(0);
 static LAST_CLICK_MS: AtomicU64 = AtomicU64::new(0);
 // 小球状态
 static BALL_MODE: AtomicBool = AtomicBool::new(false);
+// 连接状态（链路图动画）：0=未连接 1=连接中 2=已连接
+static CONN_STATE: AtomicUsize = AtomicUsize::new(1);
+// 连接状态最近一次变更的时间戳（ms），供已连接一次性淡入使用
+static CONN_SINCE: AtomicU64 = AtomicU64::new(0);
+// 上次绘制的 (状态, 量化相位)——静态状态相位不变时跳过重绘
+static LAST_CONN_KEY: AtomicU64 = AtomicU64::new(u64::MAX);
+// 连接中流动点循环周期（ms）/ 已连接一次性淡入时长（ms）
+const CONN_LOOP_MS: u64 = 1200;
+const CONN_FADE_MS: u64 = 400;
 
 // 小球直径（逻辑像素，与 ui/app.slint 的 ball-d 一致）
 const BALL_D: f32 = 60.0;
@@ -260,7 +269,7 @@ enum TrayMsg {
 }
 
 // 窗口高度常量（与 ui/app.slint 的行高对应）
-const H_EXPANDED: f32 = 445.0; // 容纳模型两行 + 趋势图 + 上下文进度条 + GPU 温度趋势 + 底栏
+const H_EXPANDED: f32 = 342.0; // 贴合内容高度（标题+模型两行+状态+大数字+趋势图+圆环+显存/GPU+日志+底栏），避免底部留白
 const H_COLLAPSED: f32 = 58.0;
 const H_SETTINGS: f32 = 268.0; // 标题34 + 设置面板210 + 边距24
 const W_WINDOW: f32 = 356.0;
@@ -510,6 +519,46 @@ fn update_chart(ui: &MainWindow, busy: bool) {
     ui.set_decode_chart(slint::Image::from_rgba8(buf));
 }
 
+/// 连接状态链路图动画：左节点—连接线—右节点（三态同构）。
+/// 未连接=中性灰空心端点+断线静止；连接中=品牌蓝虚线+流动点循环；
+/// 已连接=成功绿实线+实心端点，一次性淡入后静止。辅助文本与颜色随状态。
+fn update_conn_icon(ui: &MainWindow) {
+    let state = CONN_STATE.load(Ordering::Relaxed);
+    let now = now_ms();
+    let (phase, label, col) = match state {
+        1 => (
+            ((now % CONN_LOOP_MS) as f32) / CONN_LOOP_MS as f32,
+            "连接中…",
+            color(47, 111, 237),
+        ), // #2F6FED 品牌蓝
+        2 => {
+            let since = now.saturating_sub(CONN_SINCE.load(Ordering::Relaxed));
+            (
+                ((since as f32) / CONN_FADE_MS as f32).min(1.0),
+                "已连接",
+                color(31, 157, 85),
+            )
+        } // #1F9D55 成功绿
+        _ => (0.0, "未连接", color(138, 143, 152)), // #8A8F98 中性灰
+    };
+    // 静态状态相位不变时跳过重绘（未连接、已连接淡入完成）
+    let key = (state as u64) << 16 | ((phase * 200.0).round() as u64);
+    if LAST_CONN_KEY.load(Ordering::Relaxed) == key {
+        return;
+    }
+    LAST_CONN_KEY.store(key, Ordering::Relaxed);
+
+    let scale = ui.window().scale_factor();
+    let cw = (28.0 * scale).round() as u32;
+    let ch = (26.0 * scale).round() as u32;
+    let lh = (12.0 * scale).round() as u32;
+    let rgba = chart::build_link(cw, ch, lh, state as u32, phase);
+    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, cw, ch);
+    ui.set_conn_img(slint::Image::from_rgba8(buf));
+    ui.set_conn_text(label.into());
+    ui.set_conn_color(col);
+}
+
 fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::RequestInfo>) {
     let Ok(snap) = serde_json::from_str::<state::StateSnapshot>(data) else {
         return;
@@ -545,24 +594,43 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
     }
     ui.set_quant_text(meta.join(" · ").into());
 
-    // 模型行附加标识：text/image 模态 + 投机解码参数
-    let m_lower = snap.engine.model.to_lowercase();
-    let modality = if m_lower.contains("vl")
-        || m_lower.contains("vision")
-        || m_lower.contains("omni")
-        || m_lower.contains("image")
-        || m_lower.contains("audio")
-    {
-        "image"
+    // 模型行附加标识：输入模态徽章 + 投机解码参数。
+    // 优先用 models[] 中当前加载模型（id 匹配 engine.model）的 architecture.input_modalities
+    //（如 ["text", "image"]）；缺失时按模型名猜测兑底
+    let arch_mods = snap
+        .models
+        .iter()
+        .find(|m| m.id == snap.engine.model)
+        .or_else(|| snap.models.first())
+        .map(|m| m.architecture.input_modalities.clone())
+        .unwrap_or_default();
+    let mods: Vec<String> = if !arch_mods.is_empty() {
+        arch_mods
     } else {
-        "text"
+        let m_lower = snap.engine.model.to_lowercase();
+        let mut v = vec!["text".to_string()];
+        if m_lower.contains("vl")
+            || m_lower.contains("vision")
+            || m_lower.contains("omni")
+            || m_lower.contains("image")
+            || m_lower.contains("audio")
+        {
+            v.push("image".to_string());
+        }
+        v
     };
-    ui.set_modality_text(modality.into());
-    ui.set_modality_color(if modality == "image" {
-        color(122, 222, 160)
-    } else {
-        color(132, 160, 222)
-    });
+    let tags: Vec<ModalityTag> = mods
+        .iter()
+        .map(|m| ModalityTag {
+            label: m.clone().into(),
+            color: match m.as_str() {
+                "image" => color(122, 222, 160),
+                "audio" => color(255, 150, 80),
+                _ => color(132, 160, 222),
+            },
+        })
+        .collect();
+    ui.set_modality_tags(slint::ModelRc::from(tags.as_slice()));
     let spec_text = if snap.engine.spec > 0 || snap.engine.lookup > 0 {
         format!("spec {} · lk {}", snap.engine.spec, snap.engine.lookup)
     } else {
@@ -651,45 +719,63 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
     );
 
     let slot = snap.slots.iter().max_by_key(|s| s.ctx_used);
-    ui.set_ctx_text(
-        match slot.filter(|s| s.n_ctx > 0) {
-            Some(s) => format!(
-                "{} / {} · {:.1}%",
-                state::k(s.ctx_used),
-                state::k(s.n_ctx),
-                100.0 * s.ctx_used as f64 / s.n_ctx as f64
-            ),
-            None => "-".to_string(),
-        }
-        .into(),
-    );
-    // 上下文进度条：比例 + 颜色（越满越暖）
-    let (ctx_frac, ctx_color) = match slot.filter(|s| s.n_ctx > 0) {
-        Some(s) => {
-            let f = (s.ctx_used as f64 / s.n_ctx as f64).clamp(0.0, 1.0);
-            let c = if f > 0.85 {
-                color(255, 96, 88)
-            } else if f > 0.6 {
-                color(255, 150, 80)
-            } else {
-                color(110, 160, 220)
-            };
-            (f as f32, c)
-        }
-        None => (0.0, color(110, 160, 220)),
+    // 上下文圆环：比例 + 中心文字（used/total 换行 百分比）。弧段为热度渐变，越满越暖
+    let ctx_frac = match slot.filter(|s| s.n_ctx > 0) {
+        Some(s) => (s.ctx_used as f64 / s.n_ctx as f64).clamp(0.0, 1.0) as f32,
+        None => 0.0,
     };
-    ui.set_ctx_frac(ctx_frac);
-    ui.set_ctx_color(ctx_color);
-
-    let mut vram = format!("空闲 {} MiB", snap.engine.vram_free_mib);
-    if snap.engine.expert_cache_mib > 0 || snap.engine.ram_experts_mib > 0 {
-        vram.push_str(&format!(
-            " · 专家 {}/{}",
-            state::g(snap.engine.expert_cache_mib),
-            state::g(snap.engine.ram_experts_mib)
-        ));
+    // 中心百分比文字颜色 = 占用对应的热度色（与圆环弧渐变共用色标）
+    let ctx_col = chart::usage_heat(ctx_frac);
+    match slot.filter(|s| s.n_ctx > 0) {
+        Some(s) => {
+            // 圆环中心空间有限，用整数 K/M 紧凑显示 used/total
+            let ck = |v: i64| -> String {
+                if v >= 1_000_000 {
+                    format!("{:.1}M", v as f64 / 1_000_000.0).replace(".0M", "M")
+                } else if v >= 1_000 {
+                    format!("{}K", (v as f64 / 1000.0).round() as i64)
+                } else {
+                    v.to_string()
+                }
+            };
+            ui.set_ctx_line1(format!("{}/{}", ck(s.ctx_used), ck(s.n_ctx)).into());
+            ui.set_ctx_line2(
+                format!("{:.0}%", 100.0 * s.ctx_used as f64 / s.n_ctx as f64).into(),
+            );
+        }
+        None => {
+            ui.set_ctx_line1("-".into());
+            ui.set_ctx_line2("".into());
+        }
     }
+    ui.set_ctx_color(color(ctx_col.0, ctx_col.1, ctx_col.2));
+    {
+        let scale = ui.window().scale_factor();
+        let rw = (64.0 * scale).round() as u32;
+        let rh = (64.0 * scale).round() as u32;
+        let rgba = chart::build_ring(rw, rh, ctx_frac);
+        let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, rw, rh);
+        ui.set_ctx_ring(slint::Image::from_rgba8(buf));
+    }
+
+    // 显存/内存：占用/总共（显存取首块 GPU 显存，内存为系统 RAM）
+    let (vram, ram) = match &snap.hardware {
+        Some(hw) if !hw.gpus.is_empty() && hw.gpus[0].mem_total > 0 => (
+            format!(
+                "{}/{}",
+                state::gb(hw.gpus[0].mem_used),
+                state::gb(hw.gpus[0].mem_total)
+            ),
+            if hw.ram_total > 0 {
+                format!("{}/{}", state::gb(hw.ram_used), state::gb(hw.ram_total))
+            } else {
+                "-".to_string()
+            },
+        ),
+        _ => ("-".to_string(), "-".to_string()),
+    };
     ui.set_vram_text(vram.into());
+    ui.set_ram_text(ram.into());
 
     ui.set_gpu_text(
         match &snap.hardware {
@@ -712,21 +798,14 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
         .into(),
     );
 
-    // GPU 温度迷你趋势线（颜色表达温度状态）
+    // GPU 温度柱状条：柱高 + 颜色随温度变化（蓝→青→琥珀→橙→红，类天气预报）
     if let Some(hw) = &snap.hardware {
         if let Some(g) = hw.gpus.first() {
             chart::push_temp(g.temp as f32);
-            let tcol = if g.temp >= 80 {
-                (255, 96, 88)
-            } else if g.temp >= 60 {
-                (255, 150, 80)
-            } else {
-                (110, 160, 220)
-            };
             let scale = ui.window().scale_factor();
-            let w = ((W_WINDOW - 24.0 - 28.0) * scale).round() as u32;
-            let h = (7.0 * scale).round() as u32;
-            let rgba = chart::build_temp(w, h, tcol);
+            let w = (228.0 * scale).round() as u32;
+            let h = (14.0 * scale).round() as u32;
+            let rgba = chart::build_temp_bars(w, h);
             let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
             ui.set_temp_chart(slint::Image::from_rgba8(buf));
         }
@@ -1130,11 +1209,14 @@ fn main() {
         let show_settings = show_settings.clone();
         move || {
             let Some(ui) = ui.upgrade() else { return };
-            let mut s = settings_rc.borrow_mut();
-            s.collapsed = !s.collapsed;
-            settings::save(&s);
-            let collapsed = s.collapsed;
-            drop(s);
+            // 以 UI 当前状态为准取反：双击状态机（展开→折叠→球→bar）只改 ui.collapsed，
+            // 若这里翻 settings 里的旧值会与 UI 脱节，导致第一次点击“空翻”无可见变化
+            let collapsed = !ui.get_collapsed();
+            {
+                let mut s = settings_rc.borrow_mut();
+                s.collapsed = collapsed;
+                settings::save(&s);
+            }
             ui.set_collapsed(collapsed);
             dlog(&format!("cb collapsed={collapsed}"));
             apply_size(&ui, *show_settings.borrow());
@@ -1320,20 +1402,6 @@ fn main() {
                 update_chart(&ui, BUSY_FLAG.load(Ordering::Relaxed));
             }
 
-            static LAST_SEC: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-            let sec = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
-            if LAST_SEC.load(Ordering::Relaxed) != sec {
-                LAST_SEC.store(sec, Ordering::Relaxed);
-                dlog(&format!(
-                    "tick size={:?} pos={:?}",
-                    ui.window().size(),
-                    ui.window().position()
-                ));
-            }
-
             while let Ok(m) = tray_rx.try_recv() {
                 match m {
                     TrayMsg::ShowHide => {
@@ -1396,14 +1464,11 @@ fn main() {
                     StreamMsg::State(s) => *pending_state.borrow_mut() = Some(s),
                     StreamMsg::Logs(s) => handle_logs(&s, &ui, &mut last_log_id),
                     StreamMsg::Conn(on) => {
-                        ui.set_conn_text(
-                            if on { "● 已连接" } else { "● 未连接" }.into(),
-                        );
-                        ui.set_conn_color(if on {
-                            color(93, 224, 168)
-                        } else {
-                            color(229, 165, 74)
-                        });
+                        // 连接状态：链路图动画由 update_conn_icon 驱动（0=未连接 2=已连接）
+                        let new_state = if on { 2 } else { 0 };
+                        if CONN_STATE.swap(new_state, Ordering::Relaxed) != new_state {
+                            CONN_SINCE.store(now_ms(), Ordering::Relaxed);
+                        }
                         update_tray_tip(if on {
                             "BasaltMind · 已连接"
                         } else {
@@ -1430,9 +1495,21 @@ fn main() {
     let icon_path = write_icon_file();
     spawn_tray(tray_tx, icon_path);
 
+    // 连接链路图动画：50ms 驱动流动点/一次性淡入（仅展开态可见时）
+    let icon_ui = ui.as_weak();
+    let icon_timer = Timer::default();
+    icon_timer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
+        let Some(ui) = icon_ui.upgrade() else { return };
+        if ui.get_collapsed() || ui.get_show_settings() {
+            return;
+        }
+        update_conn_icon(&ui);
+    });
+
     // 拖动定时器：16ms 轮询光标，拖动期间实时移窗；松手时按就近原则判定贴边收球 / 恢复面板
     let drag_ui = ui.as_weak();
     let drag_show_settings = show_settings.clone();
+    let drag_settings = settings_rc.clone();
     let drag_timer = Timer::default();
     drag_timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
         if !DRAG_ACTIVE.load(Ordering::Relaxed) {
@@ -1467,6 +1544,9 @@ fn main() {
                             BALL_MODE.store(false, Ordering::Relaxed);
                             ui.set_in_ball(false);
                             ui.set_collapsed(true);
+                            // 同步持久化状态，避免与 settings.collapsed 脱节
+                            drag_settings.borrow_mut().collapsed = true;
+                            settings::save(&drag_settings.borrow());
                             let scale = ui.window().scale_factor();
                             let pw = (W_WINDOW * scale) as i32;
                             let ph = (H_COLLAPSED * scale) as i32;
@@ -1510,12 +1590,17 @@ fn main() {
                             );
                             BALL_MODE.store(true, Ordering::Relaxed);
                             ui.set_in_ball(true);
+                            // 球是折叠 bar 的紧凑形态，逻辑状态保持折叠并持久化
+                            drag_settings.borrow_mut().collapsed = true;
+                            settings::save(&drag_settings.borrow());
                             dlog(&format!("bar->ball pos=({x},{y})"));
                         } else {
                             // 展开 → 折叠
                             *drag_show_settings.borrow_mut() = false;
                             ui.set_show_settings(false);
                             ui.set_collapsed(true);
+                            drag_settings.borrow_mut().collapsed = true;
+                            settings::save(&drag_settings.borrow());
                             apply_size(&ui, false);
                             dlog("expand->collapse");
                         }

@@ -10,6 +10,7 @@ pub struct StateSnapshot {
     #[serde(default)] pub requests: Vec<RequestInfo>,
     #[serde(default)] pub totals: Option<TotalsInfo>,
     #[serde(default)] pub hardware: Option<HardwareInfo>,
+    #[serde(default)] pub models: Vec<ModelInfo>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -31,6 +32,21 @@ pub struct EngineInfo {
     #[serde(default, rename = "vram_free_mib")] pub vram_free_mib: i64,
     #[serde(default, rename = "expert_cache_mib")] pub expert_cache_mib: i64,
     #[serde(default, rename = "ram_experts_mib")] pub ram_experts_mib: i64,
+}
+
+/// models[] 条目：已加载模型的描述（id 与 engine.model 对应）
+#[derive(Deserialize, Default, Clone)]
+pub struct ModelInfo {
+    #[serde(default)] pub id: String,
+    #[serde(default)] pub architecture: ArchitectureInfo,
+}
+
+/// models[].architecture：模型能力声明（输入/输出模态等）
+#[derive(Deserialize, Default, Clone)]
+pub struct ArchitectureInfo {
+    // 输入模态（如 ["text", "image"]），模型行徽章以此为准
+    #[serde(default, rename = "input_modalities")] pub input_modalities: Vec<String>,
+    #[serde(default, rename = "output_modalities")] pub output_modalities: Vec<String>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -70,6 +86,8 @@ pub struct TotalsInfo {
 #[derive(Deserialize, Default, Clone)]
 pub struct HardwareInfo {
     #[serde(default)] pub gpus: Vec<GpuInfo>,
+    #[serde(default)] pub ram_used: i64,
+    #[serde(default)] pub ram_total: i64,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -78,6 +96,8 @@ pub struct GpuInfo {
     #[serde(default)] pub temp: i32,
     #[serde(default)] pub power: f64,
     #[serde(default)] pub power_limit: Option<f64>,
+    #[serde(default)] pub mem_used: i64,
+    #[serde(default)] pub mem_total: i64,
 }
 
 // ── GET /api/logs/stream 的 data 结构 ──────────────────────────────
@@ -118,6 +138,33 @@ pub fn k(v: i64) -> String {
     }
 }
 
-pub fn g(mib: i64) -> String {
-    format!("{:.1}G", mib as f64 / 1024.0)
+/// 字节 → "x.xG"（显存/内存 占用·总共 展示）
+pub fn gb(bytes: i64) -> String {
+    format!("{:.1}G", bytes as f64 / 1_073_741_824.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_models_input_modalities() {
+        // 复刻真实结构：models[].architecture.input_modalities（嵌套 + rename）
+        let json = r#"{
+            "engine": {"model": "Qwen4-35B-A3B"},
+            "models": [{"id": "Qwen4-35B-A3B",
+                        "architecture": {"input_modalities": ["text", "image"],
+                                         "output_modalities": ["text"]}}]
+        }"#;
+        let snap: StateSnapshot = serde_json::from_str(json).unwrap();
+        let m = snap
+            .models
+            .iter()
+            .find(|m| m.id == snap.engine.model)
+            .expect("应找到当前模型");
+        assert_eq!(
+            m.architecture.input_modalities,
+            vec!["text".to_string(), "image".to_string()]
+        );
+    }
 }
