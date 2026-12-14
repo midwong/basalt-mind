@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use chrono::TimeZone;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use slint::winit_030::WinitWindowAccessor;
 use slint::{Color, PhysicalPosition, Timer, TimerMode};
 
 slint::include_modules!();
@@ -157,7 +156,6 @@ mod ffi {
         pub fn GetWindowRect(hwnd: *mut c_void, rect: *mut RECT) -> i32;
         pub fn GetAsyncKeyState(vkey: i32) -> i16;
         pub fn GetWindowLongW(hwnd: *mut c_void, idx: i32) -> i32;
-        pub fn SetWindowLongW(hwnd: *mut c_void, idx: i32, val: i32) -> i32;
         pub fn FindWindowW(class: *const u16, title: *const u16) -> *mut c_void;
         pub fn SendMessageW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize;
         pub fn PostMessageW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> i32;
@@ -310,33 +308,8 @@ fn window_visible() -> bool {
     h != 0 && unsafe { ffi::IsWindowVisible(h as *mut c_void) != 0 }
 }
 
-// 去边框：拆掉 WS_CAPTION/THICKFRAME/SYSMENU 等样式 + 重算框架
-fn make_borderless(hwnd: isize) {
-    if hwnd == 0 {
-        return;
-    }
-    unsafe {
-        const GWL_STYLE: i32 = -16;
-        const WS_CAPTION: u32 = 0x00C00000;
-        const WS_THICKFRAME: u32 = 0x00040000;
-        const WS_SYSMENU: u32 = 0x00080000;
-        const WS_MINIMIZEBOX: u32 = 0x00020000;
-        const WS_MAXIMIZEBOX: u32 = 0x00010000;
-        let style = ffi::GetWindowLongW(hwnd as *mut c_void, GWL_STYLE) as u32;
-        let new_style = style
-            & !(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
-        ffi::SetWindowLongW(hwnd as *mut c_void, GWL_STYLE, new_style as i32);
-        ffi::SetWindowPos(
-            hwnd as *mut c_void,
-            std::ptr::null_mut(),
-            0,
-            0,
-            0,
-            0,
-            0x0020 | SWP_NOMOVE | SWP_NOSIZE | 0x0004,
-        ); // SWP_FRAMECHANGED | NOMOVE | NOSIZE | NOZORDER
-    }
-}
+// 去边框交给 ui/app.slint 的 `no-frame: true`（winit 记录装饰状态，
+// show/hide 重新应用样式时不会把标题栏加回来），不再手工改 GWL_STYLE。
 
 fn set_topmost(hwnd: isize, on: bool) {
     if hwnd == 0 {
@@ -1235,13 +1208,10 @@ fn main() {
                 s.top = Some(p.y);
                 settings::save(&s);
             }
-            // 注意：Slint 的 Window::hide() 会“注销窗口”（释放组件强引用 → 事件循环结束 → 进程退出），
-            // 收进托盘必须用 winit 原生 hide：窗口保持注册，事件循环/定时器继续跑。
-            let ok = ui
-                .window()
-                .with_winit_window(|w| w.set_visible(false))
-                .is_some();
-            dlog(&format!("close-to-tray hidden ok={ok}"));
+            // 用 Slint 自己的 hide()：只是把窗口设为不可见，不销毁窗口，
+            // 事件循环/定时器/Tray 线程继续跑（组件句柄 ui 仍在 main 里存活）
+            ui.window().hide().ok();
+            dlog("close-to-tray hidden");
         }
     });
 
@@ -1350,7 +1320,6 @@ fn main() {
                 let h = get_hwnd(&ui.window());
                 if h != 0 {
                     MAIN_HWND.store(h, Ordering::Relaxed);
-                    make_borderless(h);
                     set_topmost(h, timer_settings.borrow().topmost);
                     // 窗口图标（任务栏/Alt-Tab）
                     unsafe {
@@ -1406,20 +1375,21 @@ fn main() {
                 match m {
                     TrayMsg::ShowHide => {
                         if window_visible() {
-                            let _ = ui.window().with_winit_window(|w| w.set_visible(false));
+                            // 用 Slint 自己的 hide()（内部走 winit set_visible），
+                            // 事件循环和定时器继续运行，窗口只是不可见
+                            let _ = ui.window().hide();
                             dlog("tray hide");
                         } else {
-                            let _ = ui.window().with_winit_window(|w| w.set_visible(true));
-                            // winit set_visible 会按其内部 WindowFlags 走 apply_diff 重算窗口样式，
-                            // to_window_styles() 对顶层窗口总会加回 WS_CAPTION/WS_SYSMENU 等，把启动时
-                            // make_borderless 拆掉的边框又装了回来 → 托盘唤出后出现 Windows 原生标题栏。
-                            // 整条调用链在事件循环线程上是同步的，这里显示后立刻重新去边框即可。
-                            make_borderless(MAIN_HWND.load(Ordering::Relaxed));
-                            // 唤出后恢复置顶（winit show 不保留 z-order）
-                            set_topmost(
-                                MAIN_HWND.load(Ordering::Relaxed),
-                                timer_settings.borrow().topmost,
-                            );
+                            // 必须用 Slint 的 show() 而不是裸 winit set_visible(true)：
+                            // 后者不会把 Slint 内部的可见状态从 Hidden 改成 Shown，
+                            // 因此不会绘制首帧（窗口一片黑），也不会重设窗口尺寸。
+                            let _ = ui.window().show();
+                            // winit 显示时会按首选尺寸重设窗口，这里立即恢复真实尺寸+置顶+取句柄
+                            if MAIN_HWND.load(Ordering::Relaxed) == 0 {
+                                MAIN_HWND.store(get_hwnd(&ui.window()), Ordering::Relaxed);
+                            }
+                            apply_size(&ui, *show_settings_tick.borrow());
+                            set_topmost(MAIN_HWND.load(Ordering::Relaxed), timer_settings.borrow().topmost);
                             dlog("tray show");
                         }
                     }

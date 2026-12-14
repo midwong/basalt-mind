@@ -1,6 +1,10 @@
 # Rust 构建产物
 /target
 
+# WPF 遗留构建产物（bin/obj）
+/bin
+/obj
+
 # 可执行 / 二进制产物（只托管源码）
 *.exe
 *.pdb

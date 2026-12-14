@@ -82,6 +82,9 @@ component SmallBtn inherits Rectangle {
 export component MainWindow inherits Window {
     width: 356px;
     height: 319px;
+    // 交给 Slint/winit 去边框：winit 会记住“无装饰”状态，
+    // 之后每次 show() 重新应用窗口样式时也不会把标题栏加回来
+    no-frame: true;
     background: transparent;
 
     // ── 数据（Rust 侧写入，已格式化） ──
