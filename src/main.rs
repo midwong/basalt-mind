@@ -1133,6 +1133,21 @@ fn main() {
 
     let ui = MainWindow::new().expect("创建 UI 失败");
 
+    // ── 托盘常驻保活（修复：双击托盘隐藏窗口 / 点关闭收进托盘后进程退出） ──
+    // Slint 的 Window::hide() 在隐藏窗口的同时会释放该窗口持有的 KeepAlive
+    // （strong_component_ref.take()）。当平台 keepalive 计数归零时，Slint 内部
+    // 会调用 quit_event_loop() 结束事件循环，main() 随之返回 → 进程退出。
+    // 托盘应用需要在窗口隐藏后继续存活，故这里额外获取一个进程级 KeepAlive 并
+    // 故意不释放（mem::forget），使计数恒 ≥ 1：hide() 释放窗口那一份后仍余 1，
+    // 不会触发退出。主动退出仍走 TrayMsg::Exit 的 quit_event_loop()，不受影响。
+    match slint::private_unstable_api::ensure_context() {
+        Ok(ctx) => {
+            std::mem::forget(ctx.keep_alive());
+            dlog("keepalive acquired (tray-resident)");
+        }
+        Err(e) => dlog(&format!("keepalive acquire failed: {e:?}")),
+    }
+
     let settings_rc = Rc::new(RefCell::new(cfg));
     let show_settings = Rc::new(RefCell::new(false));
     let pending_state: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
