@@ -33,15 +33,18 @@ component StatRow inherits HorizontalLayout {
 component IconButton inherits Rectangle {
     in property <string> glyph;
     in property <bool> on: true;
+    in property <bool> active: false; // 按下/激活态：持久高亮 + 字形下移 1px
     callback activated();
     width: 28px;
     height: 24px;
     border-radius: 6px;
     opacity: root.on ? 1.0 : 0.35;
-    background: ta.has-hover ? #FFFFFF26 : transparent;
+    background: root.active ? #FFFFFF30 : (ta.has-hover ? #FFFFFF26 : transparent);
     Text {
         text: root.glyph;
         color: #C8C8D2;
+        // 按下态：字形下移 1px，配合高亮背景呈现「被按下去」的观感
+        y: root.active ? 1px : 0px;
         // Segoe MDL2 Assets 单色线性图标（苹果风格），不再用彩色 emoji
         font-family: "Segoe MDL2 Assets";
         font-size: 14px;
@@ -58,6 +61,7 @@ component IconButton inherits Rectangle {
 component SmallBtn inherits Rectangle {
     in property <string> text;
     in property <bool> primary: false;
+    in property <bool> btn-enabled: true; // 禁用时半透明且不响应点击
     callback activated();
     width: 64px;
     height: 30px;
@@ -65,6 +69,7 @@ component SmallBtn inherits Rectangle {
     background: root.primary ? #2A2A36 : #22222C;
     border-width: root.primary ? 0px : 1px;
     border-color: #FFFFFF30;
+    opacity: root.btn-enabled ? 1.0 : 0.45;
     Text {
         text: root.text;
         color: #EDEDF2;
@@ -75,7 +80,8 @@ component SmallBtn inherits Rectangle {
         height: 100%;
     }
     TouchArea {
-        clicked => { root.activated(); }
+        enabled: root.btn-enabled;
+        clicked => { if (root.btn-enabled) { root.activated(); } }
     }
 }
 
@@ -90,6 +96,7 @@ export component MainWindow inherits Window {
     // ── 数据（Rust 侧写入，已格式化） ──
     in property <string> model-text: "-";
     in property <string> quant-text: "";
+    in property <string> engine-version: ""; // 引擎版本（新版 Basalt API engine.version；空 = 隐藏）
     in property <[ModalityTag]> modality-tags: [];
     in property <string> spec-text: "";
     in property <string> status-text: "连接中…";
@@ -140,6 +147,12 @@ export component MainWindow inherits Window {
     in-out property <float> cfg-opacity: 0.7;
     in-out property <float> cfg-refresh: 1.0;
     in-out property <bool> cfg-autostart: false;
+    in-out property <string> cfg-script: ""; // 引擎启动脚本路径（.cmd / .bat / .ps1）
+
+    // ── 启动控制（Rust 侧写入） ──
+    in property <int> launch-phase: 0; // 0=未启动 1=启动中 2=运行中 3=卸载中
+    in property <string> launch-hint: "";
+    in property <color> launch-hint-color: #84848F;
 
     // ── 回调（Rust 侧实现） ──
     callback toggle-topmost();
@@ -149,6 +162,8 @@ export component MainWindow inherits Window {
     callback save-settings();
     callback cancel-settings();
     callback start-drag();
+    callback launch-click();
+    callback browse-script();
 
     if !root.in-ball : card := Rectangle {
         x: 12px;
@@ -193,6 +208,14 @@ export component MainWindow inherits Window {
                         font-weight: 700;
                         vertical-alignment: center;
                     }
+                    // 引擎版本（新版 Basalt 网页 API 提供；未上报时隐藏）。
+                    // 仅展开态显示，避免挤占折叠态的紧凑速度条。
+                    if !root.collapsed && root.engine-version != "" : Text {
+                        text: root.engine-version;
+                        color: #8B93A7;
+                        font-size: 10px;
+                        vertical-alignment: center;
+                    }
                     // 折叠态速度条（if 控制流：不折叠时不占布局空间）
                     if root.collapsed : HorizontalLayout {
                         spacing: 2px;
@@ -226,6 +249,7 @@ export component MainWindow inherits Window {
                     Rectangle { } // 弹簧
                     IconButton {
                         glyph: "\u{E713}"; // 设置
+                        active: root.show-settings; // 设置面板打开时呈按下态
                         activated => { root.toggle-settings(); }
                     }
                     IconButton {
@@ -398,7 +422,7 @@ export component MainWindow inherits Window {
                 spacing: 4px;
 
                 HorizontalLayout {
-                    height: 32px;
+                    height: 26px;
                     spacing: 8px;
                     Text { text: "服务地址"; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
                     Rectangle {
@@ -417,7 +441,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 HorizontalLayout {
-                    height: 32px;
+                    height: 26px;
                     spacing: 8px;
                     Text { text: "API 密钥"; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
                     Rectangle {
@@ -545,7 +569,8 @@ export component MainWindow inherits Window {
                     height: 28px;
                     spacing: 8px;
                     Text { text: "开机自启"; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
-                    Rectangle {
+                    Rectangle { // switch 容器：固定宽度，紧跟标签左对齐（不被布局拉伸）
+                        width: 36px;
                         Rectangle { // 轨道
                             y: 5px;
                             width: 36px;
@@ -562,9 +587,12 @@ export component MainWindow inherits Window {
                             }
                         }
                         TouchArea {
+                            width: 100%;
+                            height: 100%;
                             clicked => { root.cfg-autostart = !root.cfg-autostart; }
                         }
                     }
+                    Rectangle { } // 弹簧：把状态文字推到最右
                     Text {
                         text: root.cfg-autostart ? "已开启" : "已关闭";
                         width: 40px;
@@ -572,6 +600,68 @@ export component MainWindow inherits Window {
                         font-size: 11px;
                         vertical-alignment: center;
                         horizontal-alignment: right;
+                    }
+                }
+
+                // 启动脚本（.cmd / .bat / .ps1）
+                HorizontalLayout {
+                    height: 26px;
+                    spacing: 8px;
+                    Text { text: "启动脚本"; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
+                    Rectangle {
+                        background: #FFFFFF1F;
+                        border-radius: 6px;
+                        TextInput {
+                            text: root.cfg-script;
+                            color: #EDEDF2;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            height: 100%;
+                            // TextInput 无 padding 属性，用固定内边距让文字不贴边
+                            x: 8px;
+                            width: parent.width - 16px;
+                        }
+                    }
+                    Rectangle { // 「选择」按钮：弹出文件选择框挑脚本
+                        width: 44px;
+                        border-radius: 6px;
+                        background: #22222C;
+                        border-width: 1px;
+                        border-color: #FFFFFF30;
+                        Text {
+                            text: "选择";
+                            color: #EDEDF2;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            width: 100%;
+                            height: 100%;
+                        }
+                        TouchArea {
+                            clicked => { root.browse-script(); }
+                        }
+                    }
+                }
+
+                // 启动控制：手动启动 / 卸载 + 状态提示
+                HorizontalLayout {
+                    height: 30px;
+                    spacing: 8px;
+                    SmallBtn {
+                        text: root.launch-phase == 2 ? "卸载"
+                            : root.launch-phase == 1 ? "启动中…"
+                            : root.launch-phase == 3 ? "卸载中…"
+                            : root.launch-phase == 4 ? "运行中"
+                            : "启动";
+                        btn-enabled: root.launch-phase == 0 || root.launch-phase == 2;
+                        activated => { root.launch-click(); }
+                    }
+                    Text {
+                        text: root.launch-hint;
+                        color: root.launch-hint-color;
+                        font-size: 10px;
+                        overflow: elide;
+                        vertical-alignment: center;
                     }
                 }
 

@@ -18,6 +18,7 @@ mod sse;
 mod settings;
 mod state;
 mod chart;
+mod launcher;
 
 use sse::StreamMsg;
 use settings::Settings;
@@ -27,7 +28,7 @@ const ICON_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/basalt.ico")
 
 // ── Win32 FFI（手写，签名稳定，不依赖 windows crate） ─────────────
 
-mod ffi {
+pub(crate) mod ffi {
     use std::ffi::c_void;
 
     pub type WNDPROC = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
@@ -174,6 +175,45 @@ mod ffi {
         pub fn GetModuleHandleW(name: *const u16) -> *mut c_void;
         pub fn CreateMutexW(attrs: *const c_void, owned: i32, name: *const u16) -> *mut c_void;
         pub fn GetLastError() -> u32;
+        // 启动脚本管理：查询子进程是否存活（launcher.rs）
+        pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        pub fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        // 文件选择对话框（启动脚本「选择」按钮）
+        pub fn GetOpenFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
+    }
+
+    /// OPENFILENAMEW（x64）。repr(C) 自动处理对齐填充；字段顺序须与 C 声明一致。
+    /// lStructSize 必须填 size_of::<OPENFILENAMEW>()，API 据此识别结构版本。
+    #[repr(C)]
+    pub struct OPENFILENAMEW {
+        pub l_struct_size: u32,             // DWORD
+        pub hwnd_owner: *mut c_void,        // HWND
+        pub h_instance: *mut c_void,        // HINSTANCE
+        pub lpstr_filter: *const u16,       // LPCWSTR（描述\0模式\0…\0\0）
+        pub lpstr_custom_filter: *mut u16,  // LPWSTR
+        pub n_max_cust_filter: u32,         // DWORD
+        pub n_filter_index: u32,            // DWORD
+        pub lpstr_file: *mut u16,           // LPWSTR（回填选中路径）
+        pub n_max_file: u32,                // DWORD
+        pub lpstr_file_title: *mut u16,     // LPWSTR
+        pub n_max_file_title: u32,          // DWORD
+        pub lpstr_initial_dir: *const u16,  // LPCWSTR
+        pub lpstr_title: *const u16,        // LPCWSTR
+        pub flags: u32,                     // DWORD
+        pub n_file_offset: u16,             // WORD
+        pub n_file_extension: u16,          // WORD
+        pub lpstr_def_ext: *const u16,      // LPCWSTR
+        pub l_cust_data: u32,               // LCID（DWORD）
+        pub lpfn_hook: *mut c_void,         // LPOFNHOOKPROC
+        pub lp_template_name: *const u16,   // LPCTSTR
+        pub pv_reserved: *mut c_void,       // void*
+        pub dw_reserved: u32,               // DWORD
+        pub flags_ex: u32,                  // DWORD
     }
 }
 
@@ -269,7 +309,7 @@ enum TrayMsg {
 // 窗口高度常量（与 ui/app.slint 的行高对应）
 const H_EXPANDED: f32 = 342.0; // 贴合内容高度（标题+模型两行+状态+大数字+趋势图+圆环+显存/GPU+日志+底栏），避免底部留白
 const H_COLLAPSED: f32 = 58.0;
-const H_SETTINGS: f32 = 268.0; // 标题34 + 设置面板210 + 边距24
+const H_SETTINGS: f32 = 320.0; // 标题34 + 设置面板262（输入框减矮至26px） + 边距24
 const W_WINDOW: f32 = 356.0;
 
 /// Basalt 主题橙色（web 版 --accent: #FF7A3D）
@@ -567,6 +607,9 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
     }
     ui.set_quant_text(meta.join(" · ").into());
 
+    // 引擎版本（新版 Basalt 网页 API 的 engine.version，标题栏展示；空 = 隐藏）
+    ui.set_engine_version(snap.engine.version.trim().to_string().into());
+
     // 模型行附加标识：输入模态徽章 + 投机解码参数。
     // 优先用 models[] 中当前加载模型（id 匹配 engine.model）的 architecture.input_modalities
     //（如 ["text", "image"]）；缺失时按模型名猜测兑底
@@ -830,6 +873,82 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
         }
     }
     update_tray_tip(&lines.join("\n"));
+}
+
+/// 同步启动状态到 UI（按钮文案/禁用 + 提示文本/颜色）
+fn sync_launch_ui(ui: &MainWindow, l: &launcher::Launcher) {
+    use launcher::Phase;
+    // 引擎已在外部运行（非本面板拉起）：无法启动（端口冲突）也无法卸载，
+    // 按钮禁用显示「运行中」
+    if l.is_external() {
+        ui.set_launch_phase(4);
+        ui.set_launch_hint("非本面板启动，无法卸载".into());
+        ui.set_launch_hint_color(color(132, 132, 143));
+        return;
+    }
+    ui.set_launch_phase(match l.phase() {
+        Phase::Idle => 0,
+        Phase::Starting => 1,
+        Phase::Running => 2,
+        Phase::Stopping => 3,
+    });
+    let hint = l.hint();
+    // 仅启动失败提示（Idle 阶段且 hint 非空）标红，其余灰色
+    let failed = l.phase() == Phase::Idle && !hint.is_empty();
+    ui.set_launch_hint(hint.to_string().into());
+    ui.set_launch_hint_color(if failed {
+        color(255, 107, 107)
+    } else {
+        color(132, 132, 143)
+    });
+}
+
+/// 弹出 Windows 文件选择框挑启动脚本，返回选中路径（None = 用户取消）。
+/// hwnd 为面板窗口句柄（作对话框父窗口，居中且模态）；为 0 时独立弹出。
+fn browse_script_dialog(hwnd: isize) -> Option<String> {
+    // 过滤器格式：描述\0模式\0描述\0模式\0\0（双 null 结尾）
+    let filter = "Basalt 启动脚本 (*.cmd;*.bat;*.ps1)\0*.cmd;*.bat;*.ps1\0所有文件\0*.*\0\0";
+    let filter_w: Vec<u16> = filter.encode_utf16().collect();
+    let title_w = w16("选择启动脚本");
+    const MAX_FILE: usize = 512;
+    let mut file_buf = vec![0u16; MAX_FILE];
+    // OFN_EXPLORER(0x80000) | OFN_FILEMUSTEXIST(0x1000) | OFN_NOCHANGEDIR(0x8)
+    const FLAGS: u32 = 0x0008_0000 | 0x0000_1000 | 0x0000_0008;
+    let mut ofn = ffi::OPENFILENAMEW {
+        l_struct_size: std::mem::size_of::<ffi::OPENFILENAMEW>() as u32,
+        hwnd_owner: if hwnd != 0 { hwnd as *mut c_void } else { std::ptr::null_mut() },
+        h_instance: std::ptr::null_mut(),
+        lpstr_filter: filter_w.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: MAX_FILE as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title_w.as_ptr(),
+        flags: FLAGS,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: std::ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: std::ptr::null_mut(),
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    if unsafe { ffi::GetOpenFileNameW(&mut ofn) } == 0 {
+        return None; // 取消或出错
+    }
+    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path = String::from_utf16_lossy(&file_buf[..end]);
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
 }
 
 // ── 托盘（独立线程 + 隐藏消息窗口） ────────────────────────────────
@@ -1150,6 +1269,7 @@ fn main() {
 
     let settings_rc = Rc::new(RefCell::new(cfg));
     let show_settings = Rc::new(RefCell::new(false));
+    let launch_rc = Rc::new(RefCell::new(launcher::Launcher::new()));
     let pending_state: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let last_render: Rc<RefCell<Instant>> = Rc::new(RefCell::new(Instant::now()));
     let last_request: Rc<RefCell<Option<state::RequestInfo>>> = Rc::new(RefCell::new(None));
@@ -1254,6 +1374,7 @@ fn main() {
         let ui = ui.as_weak();
         let show_settings = show_settings.clone();
         let settings_rc = settings_rc.clone();
+        let launch_rc = launch_rc.clone();
         move || {
             let Some(ui) = ui.upgrade() else { return };
             let v = !*show_settings.borrow();
@@ -1266,6 +1387,8 @@ fn main() {
                 ui.set_cfg_opacity(s.opacity as f32);
                 ui.set_cfg_refresh(s.refresh_ms as f32 / 1000.0);
                 ui.set_cfg_autostart(s.autostart);
+                ui.set_cfg_script(s.launch_script.clone().into());
+                sync_launch_ui(&ui, &launch_rc.borrow());
             } else {
                 ui.set_cfg_opacity(settings_rc.borrow().opacity as f32);
             }
@@ -1306,6 +1429,7 @@ fn main() {
                 s.opacity = ui.get_cfg_opacity() as f64;
                 s.refresh_ms = (ui.get_cfg_refresh() * 1000.0) as i32;
                 s.autostart = ui.get_cfg_autostart();
+                s.launch_script = ui.get_cfg_script().to_string();
                 settings::save(&s);
             }
             let snap = settings_rc.borrow().clone();
@@ -1319,10 +1443,46 @@ fn main() {
         }
     });
 
+    ui.on_launch_click({
+        let ui = ui.as_weak();
+        let launch_rc = launch_rc.clone();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            let mut l = launch_rc.borrow_mut();
+            match l.phase() {
+                // 未启动 → 用设置面板当前填写的脚本路径拉起（改完不必先保存）。
+                // 引擎已在外部运行时不重复拉起（端口冲突），按钮此时也已禁用。
+                launcher::Phase::Idle if !l.is_external() => {
+                    let script = ui.get_cfg_script().to_string();
+                    l.start(&script);
+                }
+                // 运行中 → 安全卸载（结束进程树）
+                launcher::Phase::Running => l.unload(),
+                // 启动中 / 卸载中 / 外部引擎运行中：按钮已禁用，这里兜底忽略
+                _ => {}
+            }
+            sync_launch_ui(&ui, &l);
+        }
+    });
+
+    ui.on_browse_script({
+        let ui = ui.as_weak();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            // 以面板窗口为父弹文件选择框；选中后回填输入框（是否保存仍由「保存」决定）
+            let hwnd = MAIN_HWND.load(Ordering::Relaxed);
+            if let Some(path) = browse_script_dialog(hwnd) {
+                dlog(&format!("browse script selected: {path}"));
+                ui.set_cfg_script(path.into());
+            }
+        }
+    });
+
     // ── UI 定时器：托盘消息 + 流数据 + 节流渲染 ──
     let timer_ui = ui.as_weak();
     let timer_settings = settings_rc.clone();
     let show_settings_tick = show_settings.clone();
+    let launch_tick = launch_rc.clone();
     let timer = Timer::default();
     timer.start(
         TimerMode::Repeated,
@@ -1474,6 +1634,12 @@ fn main() {
                     *pending_state.borrow_mut() = Some(data);
                 }
             }
+
+            // 启动状态机：子进程自行退出收尾 / 启动中→引擎已连接则转运行中
+            let connected = CONN_STATE.load(Ordering::Relaxed) == 2;
+            if launch_tick.borrow_mut().poll(connected) {
+                sync_launch_ui(&ui, &launch_tick.borrow());
+            }
         },
     );
 
@@ -1617,4 +1783,25 @@ fn main() {
         ui.window().show().expect("显示窗口失败");
     }
     slint::run_event_loop().expect("事件循环失败");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ffi::OPENFILENAMEW;
+    use std::mem::{size_of, zeroed};
+
+    /// 验证 OPENFILENAMEW 的 repr(C) 布局符合 x64 C 对齐规则。
+    /// 字段顺序或类型写错会改变偏移/大小，导致 GetOpenFileNameW 行为异常。
+    #[test]
+    fn openfilenamew_layout_x64() {
+        // 总大小 152（含扩展成员 pvReserved / dwReserved / FlagsEx）
+        assert_eq!(size_of::<OPENFILENAMEW>(), 152);
+        let base: OPENFILENAMEW = unsafe { zeroed() };
+        let p = &base as *const _ as usize;
+        assert_eq!(&base.hwnd_owner as *const _ as usize - p, 8);
+        assert_eq!(&base.lpstr_filter as *const _ as usize - p, 24);
+        assert_eq!(&base.lpstr_file as *const _ as usize - p, 48);
+        assert_eq!(&base.flags as *const _ as usize - p, 96);
+        assert_eq!(&base.lpfn_hook as *const _ as usize - p, 120);
+    }
 }

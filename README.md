@@ -19,8 +19,8 @@
   带末端呼吸光点动效，忙/闲自动换色。
 - **上下文进度条 / GPU 温度趋势**：上下文占用进度条随占用变色（蓝→橙→红）；
   GPU 温度以细条趋势线呈现（<60° 蓝 / ≥60° 橙 / ≥80° 红），同样 CPU 光栅化、极省内存。
-- **实时数据**：直连 Basalt SSE 接口，decode / prefill / GPU / 日志走马灯。
-- **设置面板**：服务地址、API 密钥、透明度（实时预览）、刷新间隔。
+- **实时数据**：直连 Basalt SSE 接口，decode / prefill / GPU / 日志走马灯；标题栏显示引擎版本（新版 API `engine.version`）。
+- **设置面板**：服务地址、API 密钥、透明度（实时预览）、刷新间隔、启动脚本（.cmd / .bat / .ps1）+ 手动启动/卸载按钮。
 - **托盘与自启**：托盘双击显隐、右键菜单；开机自启默认关闭（避免与 WPF 版冲突）。
 
 ## 内存实测
@@ -76,6 +76,7 @@ cmd /c build.bat build --release
 | `src/sse.rs` | SSE 客户端（chunked 解码、重连） |
 | `src/state.rs` | 状态 JSON 解析 + 派生字段（prefill 等） |
 | `src/settings.rs` | 设置持久化 + 注册表自启 |
+| `src/launcher.rs` | 引擎启动脚本管理（cmd/ps1 拉起、进程树安全卸载、启动状态机） |
 | `src/icon.rs` | 程序化生成应用/托盘图标 |
 | `src/main.rs` | Win32 手写 FFI（托盘/置顶/拖动/互斥）+ 渲染接线 |
 

@@ -23,7 +23,9 @@ pub struct SlotInfo {
 #[derive(Deserialize, Default, Clone)]
 pub struct EngineInfo {
     #[serde(default)] pub model: String,
-    #[serde(default)] pub version: String,
+    /// 引擎版本。新版 Basalt API 把版本号放在 engine 对象里、键名为 "engine"
+    /// （如 "0.11.0"），用 alias 兼容该键；同时保留对 "version" 键的支持。
+    #[serde(default, alias = "engine")] pub version: String,
     #[serde(default)] pub quant: String,
     // 投机解码参数（spec=草稿长度配置、mtp_max=多token预测上限、lookup=lookup decoding）
     #[serde(default)] pub spec: i64,
@@ -166,5 +168,25 @@ mod tests {
             m.architecture.input_modalities,
             vec!["text".to_string(), "image".to_string()]
         );
+    }
+
+    #[test]
+    fn parse_engine_version_from_engine_key() {
+        // 复刻真实结构：版本号在 engine 对象里、键名为 "engine"（如 "0.11.0"）
+        let json = r#"{
+            "engine": {"model": "Qwen4-35B-A3B", "engine": "0.11.0",
+                       "commit": "14a54d7236", "quant": "NVFP4"}
+        }"#;
+        let snap: StateSnapshot = serde_json::from_str(json).unwrap();
+        assert_eq!(snap.engine.version, "0.11.0");
+        assert_eq!(snap.engine.quant, "NVFP4");
+    }
+
+    #[test]
+    fn parse_engine_version_fallback_key() {
+        // 兼容：若未来 API 改用 "version" 键也能解析
+        let json = r#"{"engine": {"model": "m", "version": "1.2.3"}}"#;
+        let snap: StateSnapshot = serde_json::from_str(json).unwrap();
+        assert_eq!(snap.engine.version, "1.2.3");
     }
 }

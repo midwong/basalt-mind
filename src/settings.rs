@@ -13,6 +13,8 @@ pub struct Settings {
     #[serde(default)] pub api_key: String,
     #[serde(default = "def_opacity")] pub opacity: f64,
     #[serde(default = "def_refresh")] pub refresh_ms: i32,
+    /// 引擎启动脚本路径（.cmd / .bat / .ps1），空 = 未配置
+    #[serde(default)] pub launch_script: String,
 }
 
 fn def_topmost() -> bool { true }
@@ -32,6 +34,7 @@ impl Default for Settings {
             api_key: String::new(),
             opacity: 0.7,
             refresh_ms: 1000,
+            launch_script: String::new(),
         }
     }
 }
