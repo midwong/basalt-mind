@@ -5,6 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// SSE 读超时：引擎状态/日志流心跳约 1 次/秒（实测 ~1.1Hz），连续 30s 收不到任何
+/// 数据即判定为半开死连接（网络静默断开 / 引擎进程被杀但 TCP 未正常关闭），主动
+/// 断开并触发重连，避免面板停留在「已连接」却永远收不到数据的假死状态。
+const SSE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// 流消息：状态流 / 日志流 / 状态流连接与否
 pub enum StreamMsg {
     State(String),
@@ -172,7 +177,11 @@ fn connect_once(
     req.push_str("\r\n");
     stream.write_all(req.as_bytes())?;
 
-    let mut reader = BufReader::new(stream.try_clone()?);
+    // 读超时：半开连接（对端静默消失）时 read 会永久阻塞，设超时使其返回错误，
+    // 由外层 spawn 的重连循环接管。此处直接把原 stream 交给 BufReader（不再 try_clone），
+    // 确保超时设置作用于实际读取的流。
+    stream.set_read_timeout(Some(SSE_READ_TIMEOUT))?;
+    let mut reader = BufReader::new(stream);
     // 状态行
     let mut status = Vec::new();
     reader.read_until(b'\n', &mut status)?;

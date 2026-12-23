@@ -284,8 +284,9 @@ pub fn build_link(w: u32, h: u32, link_h: u32, state: u32, phase: f32) -> Vec<u8
     buf
 }
 
-/// 生成 w×h 的 RGBA 位图。phase∈[0,1) 用于光点呼吸；accent 为线/面积主色。
-pub fn build(w: u32, h: u32, phase: f32, accent: (u8, u8, u8)) -> Vec<u8> {
+/// 生成 w×h 的 RGBA 位图。phase∈[0,1) 用于光点呼吸；accent 为线/面积主色；
+/// scroll∈[0,1] 为曲线自上次推入采样以来左移的「采样宽度」比例，实现平滑滚动。
+pub fn build(w: u32, h: u32, phase: f32, accent: (u8, u8, u8), scroll: f32) -> Vec<u8> {
     let mut buf = vec![0u8; w as usize * h as usize * 4];
     let hist = HIST.lock().unwrap();
     let n = hist.len();
@@ -307,19 +308,34 @@ pub fn build(w: u32, h: u32, phase: f32, accent: (u8, u8, u8)) -> Vec<u8> {
     }
     let ymax = *SMOOTH_MAX.lock().unwrap();
 
-    let value_at = |t: f32| -> f32 {
-        let pos = t * (n as f32 - 1.0);
-        let i0 = pos.floor() as usize;
+    // scroll∈[0,1]：曲线自上次推入采样以来已左移的采样宽度比例。
+    //
+    // 延迟一个采样宽度（下式的 -1.0）：图表右缘对应「一个采样间隔之前」的时刻，
+    // 最新采样始终在右缘外侧待命，右缘取值是「次新↔最新」两采样的插值。于是新采样
+    // 到来时右缘（及呼吸光点）不再突跳，而是在一个间隔内平滑滑入——用约 1s 的延迟
+    // 换来零跳变。代价：右缘显示的值平均滞后半个间隔（可接受，精确值见大数字）。
+    //
+    // 像素 x 对应采样索引 i = x/slot + scroll - 1；i<0 保持最旧值（左缘），i>=n-1 保持最新值。
+    let slot = (w - 1) as f32 / (n - 1) as f32;
+    let scroll = scroll.clamp(0.0, 1.0);
+    let value_at_x = |x: f32| -> f32 {
+        let i = x / slot + scroll - 1.0;
+        if i <= 0.0 {
+            return hist[0];
+        }
+        if i >= (n - 1) as f32 {
+            return hist[n - 1];
+        }
+        let i0 = i.floor() as usize;
         let i1 = (i0 + 1).min(n - 1);
-        let f = pos - i0 as f32;
+        let f = i - i0 as f32;
         hist[i0] * (1.0 - f) + hist[i1] * f
     };
 
     // 逐列画面积 + 折线
     let mut last_y = bot;
     for x in 0..w {
-        let t = x as f32 / (w - 1) as f32;
-        let v = value_at(t);
+        let v = value_at_x(x as f32);
         let y = bot - (v / ymax) * span;
         // 面积：从曲线向下渐变填充
         let ytop = y.max(top) as i32;
@@ -456,5 +472,27 @@ mod tests {
         }
         let path = std::env::temp_dir().join("link_preview.bmp");
         save_bmp(&path, &sheet, cw, total_h);
+    }
+
+    /// 滚动冒烟测试：不同 scroll 值不 panic、缓冲区尺寸正确，且 scroll 确实改变曲线。
+    #[test]
+    fn build_scroll_smoke() {
+        let w = 100u32;
+        let h = 40u32;
+        // 推入递增采样形成斜坡曲线（n>=2 才会真正绘制）
+        for i in 0..10 {
+            push(i as f32);
+        }
+        let accent = (255u8, 122u8, 61u8);
+        let a = build(w, h, 0.0, accent, 0.0);
+        let b = build(w, h, 0.0, accent, 0.5);
+        let c = build(w, h, 0.0, accent, 1.0);
+        let size = (w * h * 4) as usize;
+        assert_eq!(a.len(), size);
+        assert_eq!(b.len(), size);
+        assert_eq!(c.len(), size);
+        // 斜坡数据下，不同 scroll 应得到不同曲线（验证滚动生效）
+        assert_ne!(a, b, "scroll 0 与 0.5 的曲线应不同");
+        assert_ne!(b, c, "scroll 0.5 与 1.0 的曲线应不同");
     }
 }
