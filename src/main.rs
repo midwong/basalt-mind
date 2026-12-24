@@ -19,11 +19,9 @@ mod settings;
 mod state;
 mod chart;
 mod launcher;
-mod anim;
 
 use sse::StreamMsg;
 use settings::Settings;
-use anim::AnimState;
 
 /// 应用图标（build.rs 生成；托盘/窗口图标与 exe 资源共用同一份）
 const ICON_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/basalt.ico"));
@@ -287,9 +285,6 @@ static LAST_CONN_KEY: AtomicU64 = AtomicU64::new(u64::MAX);
 // 连接中流动点循环周期（ms）/ 已连接一次性淡入时长（ms）
 const CONN_LOOP_MS: u64 = 1200;
 const CONN_FADE_MS: u64 = 400;
-// 数据平滑时间常数（秒）：约 τ 内完成 63% 逼近、3τ 完成 95%。
-// 0.14s → 数字在 ~0.42s 内滑向新值，1s 刷新周期内稳定落定，既顺滑又不拖沓。
-const ANIM_TAU_S: f32 = 0.14;
 // 空闲降帧宽限期（毫秒）：引擎连续空闲超过该时长才把动画降到「静止」省 CPU。
 // 设宽限期的原因：agent 执行耗时命令（编译/测试等）时推理引擎也会空闲，但任务
 // 仍在进行，不应立刻降帧；忙时则无宽限期、立即恢复 30fps。60s 可覆盖多数命令间隙。
@@ -527,17 +522,17 @@ fn handle_logs(data: &str, ui: &MainWindow, last_log_id: &mut i64) {
 }
 
 /// 重绘 decode 趋势图（CPU 光栅化，只占一张小位图）。phase 驱动末端光点呼吸，
-/// scroll 驱动曲线平滑左移（见 chart::build）。
-fn update_chart(ui: &MainWindow, busy: bool, scroll: f32) {
+/// now 驱动时间轴匀速左移滚动（见 chart::build）。
+fn update_chart(ui: &MainWindow, busy: bool, now: u64) {
     let scale = ui.window().scale_factor();
     let w = (((W_WINDOW - 24.0) - 28.0) * scale).round() as u32;
     let h = (46.0 * scale).round() as u32;
     if w < 4 || h < 8 {
         return;
     }
-    let phase = ((now_ms() % 1500) as f32) / 1500.0;
+    let phase = ((now % 1500) as f32) / 1500.0;
     let accent = if busy { (255, 122, 61) } else { (150, 160, 190) };
-    let rgba = chart::build(w, h, phase, accent, scroll);
+    let rgba = chart::build(w, h, phase, accent, now);
     let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
     ui.set_decode_chart(slint::Image::from_rgba8(buf));
 }
@@ -582,13 +577,7 @@ fn update_conn_icon(ui: &MainWindow) {
     ui.set_conn_color(col);
 }
 
-fn render_state(
-    data: &str,
-    ui: &MainWindow,
-    last_request: &mut Option<state::RequestInfo>,
-    anim: &mut AnimState,
-    push_interval_ms: u64,
-) {
+fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::RequestInfo>) {
     let Ok(snap) = serde_json::from_str::<state::StateSnapshot>(data) else {
         return;
     };
@@ -698,17 +687,13 @@ fn render_state(
         .tok_s
         .filter(|v| *v > 0.0)
         .or_else(|| last.as_ref().map(|r| r.decode_tok_s));
-    // decode 数字由 30fps 动画定时器缓动写入，这里只更新目标值
-    match decode {
-        Some(v) => {
-            anim.decode.set(v as f32);
-            anim.has_decode = true;
-        }
-        None => {
-            anim.decode.reset();
-            anim.has_decode = false;
-        }
-    }
+    // decode 数字按刷新频率实时直写真实值（无缓动、无延迟）
+    let decode_text = match decode {
+        Some(v) => format!("{:.1}", v),
+        None => "-".to_string(),
+    };
+    ui.set_decode_text(decode_text.clone().into());
+    ui.set_collapsed_decode(decode_text.into());
     ui.set_decode_hint(
         if decode.is_none() {
             "decode t/s".to_string()
@@ -723,28 +708,22 @@ fn render_state(
     ui.set_decode_color(if busy { accent() } else { idle_fg() });
     ui.set_prefill_color(if busy { accent() } else { idle_fg() });
 
-    // 趋势图：推入原始采样 + 记录推入时刻（滚动/呼吸动画由动画定时器驱动）
+    // 趋势图：推入原始采样（带时间戳，时间轴定位、匀速滚动由真实时间驱动）
     BUSY_FLAG.store(busy, Ordering::Relaxed);
-    chart::push(decode.map(|v| v as f32).unwrap_or(0.0));
-    anim.last_push_ms = now_ms();
-    anim.push_interval_ms = push_interval_ms;
+    chart::push(decode.map(|v| v as f32).unwrap_or(0.0), now_ms());
 
     let prefill = snap
         .live
         .prefill_tok_s_mean
         .filter(|v| *v > 0.0)
         .or_else(|| last.as_ref().and_then(state::compute_prefill));
-    // prefill 数字由动画定时器缓动写入，这里只更新目标值
-    match prefill {
-        Some(v) => {
-            anim.prefill.set(v as f32);
-            anim.has_prefill = true;
-        }
-        None => {
-            anim.prefill.reset();
-            anim.has_prefill = false;
-        }
-    }
+    // prefill 数字按刷新频率实时直写真实值（无缓动、无延迟）
+    let prefill_text = match prefill {
+        Some(v) => format!("{:.0}", v),
+        None => "-".to_string(),
+    };
+    ui.set_prefill_text(prefill_text.clone().into());
+    ui.set_collapsed_prefill(prefill_text.into());
     ui.set_prefill_hint(
         if prefill.is_none() {
             "prefill t/s".to_string()
@@ -792,8 +771,16 @@ fn render_state(
         }
     }
     ui.set_ctx_color(color(ctx_col.0, ctx_col.1, ctx_col.2));
-    // 圆环弧比例由动画定时器缓动重绘（弧平滑伸缩）；中心文字保持 1Hz 精确值
-    anim.ctx_frac.set(ctx_frac);
+    // 圆环弧按刷新频率直写真实比例实时重绘（无缓动）；中心文字同为 1Hz 精确值
+    {
+        let scale = ui.window().scale_factor();
+        let rw = (64.0 * scale).round() as u32;
+        let rh = (64.0 * scale).round() as u32;
+        let rgba = chart::build_ring(rw, rh, ctx_frac);
+        let buf =
+            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, rw, rh);
+        ui.set_ctx_ring(slint::Image::from_rgba8(buf));
+    }
 
     // 显存/内存：占用/总共（显存取首块 GPU 显存，内存为系统 RAM）
     let (vram, ram) = match &snap.hardware {
@@ -1456,15 +1443,24 @@ fn main() {
     ui.on_launch_click({
         let ui = ui.as_weak();
         let launch_rc = launch_rc.clone();
+        let settings_rc = settings_rc.clone();
         move || {
             let Some(ui) = ui.upgrade() else { return };
             let mut l = launch_rc.borrow_mut();
             match l.phase() {
-                // 未启动 → 用设置面板当前填写的脚本路径拉起（改完不必先保存）。
-                // 引擎已在外部运行时不重复拉起（端口冲突），按钮此时也已禁用。
+                // 未启动 → 用设置面板当前填写的脚本路径拉起。启动被接受后即把路径
+                // 写入设置并落盘（重启后面板仍在，无需先点「保存」）。引擎已在外部
+                // 运行时不重复拉起（端口冲突），按钮此时也已禁用。
                 launcher::Phase::Idle if !l.is_external() => {
                     let script = ui.get_cfg_script().to_string();
                     l.start(&script);
+                    // 修复：启动被接受（进入 Starting）即持久化脚本路径，
+                    // 否则「不点保存就重启」会丢失已填路径
+                    if l.phase() == launcher::Phase::Starting {
+                        let mut s = settings_rc.borrow_mut();
+                        s.launch_script = script.clone();
+                        settings::save(&s);
+                    }
                 }
                 // 运行中 → 安全卸载（结束进程树）
                 launcher::Phase::Running => l.unload(),
@@ -1488,16 +1484,11 @@ fn main() {
         }
     });
 
-    // ── 动画状态：1Hz render_state 写目标值，30fps 定时器缓动渲染（见 anim.rs） ──
-    let anim_rc: Arc<std::sync::Mutex<AnimState>> =
-        Arc::new(std::sync::Mutex::new(AnimState::new()));
-
     // ── UI 定时器：托盘消息 + 流数据 + 节流渲染 ──
     let timer_ui = ui.as_weak();
     let timer_settings = settings_rc.clone();
     let show_settings_tick = show_settings.clone();
     let launch_tick = launch_rc.clone();
-    let anim_tick = anim_rc.clone();
     let timer = Timer::default();
     timer.start(
         TimerMode::Repeated,
@@ -1641,14 +1632,7 @@ fn main() {
                     Duration::from_millis(timer_settings.borrow().refresh_ms.max(100) as u64);
                 if last_render.borrow().elapsed() >= interval {
                     *last_render.borrow_mut() = Instant::now();
-                    let mut anim = anim_tick.lock().unwrap();
-                    render_state(
-                        &data,
-                        &ui,
-                        &mut *last_request.borrow_mut(),
-                        &mut anim,
-                        interval.as_millis() as u64,
-                    );
+                    render_state(&data, &ui, &mut *last_request.borrow_mut());
                 } else {
                     *pending_state.borrow_mut() = Some(data);
                 }
@@ -1665,30 +1649,15 @@ fn main() {
     let icon_path = write_icon_file();
     spawn_tray(tray_tx, icon_path);
 
-    // ── 30fps 动画定时器：数据平滑（缓动）+ 趋势图/圆环重绘 ──
-    // 把「数据到达（1Hz）」与「画面渲染（30fps）」解耦：每帧把显示值向目标值缓动，
-    // 消除「一秒一跳」的卡顿感。平滑推进恒执行（仅浮点运算），窗口隐藏时也跟随
-    // 目标值，回到前台时数值已落定、不会跳变；仅 UI 工作（写文本/重绘位图）在可见时做。
+    // ── 30fps 动画定时器：仅负责趋势图丝滑滚动 ──
+    // 数字（decode/prefill/上下文圆环）由 render_state 按 1Hz 直接写入真实值
+    // （实时、无缓动）；本定时器只做趋势图 30fps 时间轴匀速滚动 + 空闲降帧省 CPU。
     let anim_ui = ui.as_weak();
-    let anim_state = anim_rc.clone();
-    let anim_last = Rc::new(RefCell::new(Instant::now()));
-    // 上次绘制的圆环比例（NaN 哨兵保证首帧必绘；之后比例不变则跳过重绘省功）
-    let ring_last = Rc::new(RefCell::new(f32::NAN));
     // 引擎最近一次忙的时刻（ms），用于空闲降帧判定；初始为当前时间，启动后有完整宽限期
     let last_busy_ms = Rc::new(RefCell::new(now_ms()));
     let anim_timer = Timer::default();
     anim_timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
         let Some(ui) = anim_ui.upgrade() else { return };
-        // 帧间隔（秒）：用真实流逝时间，保证缓动帧率无关
-        let dt = {
-            let mut last = anim_last.borrow_mut();
-            let dt = last.elapsed().as_secs_f32();
-            *last = Instant::now();
-            dt
-        };
-        // 恒推进平滑（便宜）；隐藏时也跟随目标，避免回前台跳变
-        anim_state.lock().unwrap().step_all(dt, ANIM_TAU_S);
-
         // 追踪引擎忙闲（供空闲降帧判定），每帧都更新、与可见性无关
         let busy = BUSY_FLAG.load(Ordering::Relaxed);
         if busy {
@@ -1700,79 +1669,18 @@ fn main() {
             return;
         }
 
-        // 折叠态：只更新折叠 bar 的两个数字（缓动、便宜、恒写以保证正确性）
-        if ui.get_collapsed() {
-            let a = anim_state.lock().unwrap();
-            ui.set_collapsed_decode(
-                if a.has_decode {
-                    format!("{:.1}", a.decode.cur())
-                } else {
-                    "-".to_string()
-                }
-                .into(),
-            );
-            ui.set_collapsed_prefill(
-                if a.has_prefill {
-                    format!("{:.0}", a.prefill.cur())
-                } else {
-                    "-".to_string()
-                }
-                .into(),
-            );
-            return;
-        }
-        // 设置面板：主内容隐藏，无需动画
-        if ui.get_show_settings() {
+        // 折叠态 / 设置面板：趋势图不可见，无需滚动（数字已由 render_state 1Hz 直写）
+        if ui.get_collapsed() || ui.get_show_settings() {
             return;
         }
 
-        // 展开态·空闲降帧：连续空闲超过宽限期才跳过本帧渲染。此时数字已落定、
-        // 趋势图已静止，跳过省最多 CPU（图表是重绘主力）。忙时立即恢复 30fps
-        // （busy 每帧更新、无宽限期），满足「任务一来马上切 30」。
+        // 展开态·空闲降帧：连续空闲超过宽限期才跳过本帧图表重绘（趋势图已静止）。
+        // 忙时立即恢复 30fps（busy 每帧更新、无宽限期），满足「任务一来马上切 30」。
         if !busy && now_ms().saturating_sub(*last_busy_ms.borrow()) >= IDLE_GRACE_MS {
             return;
         }
-
-        let mut a = anim_state.lock().unwrap();
-
-        // 展开态：写缓动数字
-        ui.set_decode_text(
-            if a.has_decode {
-                format!("{:.1}", a.decode.cur())
-            } else {
-                "-".to_string()
-            }
-            .into(),
-        );
-        ui.set_prefill_text(
-            if a.has_prefill {
-                format!("{:.0}", a.prefill.cur())
-            } else {
-                "-".to_string()
-            }
-            .into(),
-        );
-
-        // 趋势图：scroll 驱动曲线平滑左移，phase 驱动末端呼吸（30fps 顺滑）
-        let scroll = a.scroll(now_ms());
-        update_chart(&ui, busy, scroll);
-
-        // 上下文圆环：用缓动比例重绘（弧平滑伸缩）。比例未变化时跳过重绘（idle 省功）。
-        let frac = a.ctx_frac.cur();
-        let ring_changed = {
-            let last = ring_last.borrow();
-            last.is_nan() || (frac - *last).abs() > 1e-4
-        };
-        if ring_changed {
-            *ring_last.borrow_mut() = frac;
-            let scale = ui.window().scale_factor();
-            let rw = (64.0 * scale).round() as u32;
-            let rh = (64.0 * scale).round() as u32;
-            let rgba = chart::build_ring(rw, rh, frac);
-            let buf =
-                slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, rw, rh);
-            ui.set_ctx_ring(slint::Image::from_rgba8(buf));
-        }
+        // 趋势图：时间轴定位（匀速滚动），phase 驱动末端呼吸
+        update_chart(&ui, busy, now_ms());
     });
 
     // 连接链路图动画：50ms 驱动流动点/一次性淡入（仅展开态可见时）

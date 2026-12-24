@@ -1,19 +1,37 @@
 // decode 速度趋势图：纯 CPU 光栅化（软件渲染路线），只占一张小位图的内存。
 // 绘制「面积渐变填充 + 折线 + 末端呼吸光点」，数据来自环形缓冲。
+// x 轴按真实时间（毫秒）定位：图表匀速滚动、与采样时刻抖动无关；值不变时
+// 采样共线，曲线即水平直线。
 use std::sync::Mutex;
 
-const N: usize = 72; // 采样点数（约 72s @1Hz）
+const N: usize = 72; // 温度采样点数（温度柱状条用）
 
-static HIST: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+// 趋势图：x 轴跨越的时间窗（ms）。采样按时间戳定位，窗口内匀速左移。
+const WINDOW_MS: u64 = 72_000;
+// 右缘延迟（ms）：右缘对应「此刻往前这么多」，最新采样在右缘外侧待命、于一个
+// 采样间隔内平滑滑入，避免新采样到来时末端光点突跳（约 1s 延迟换零跳变）。
+const EDGE_DELAY_MS: u64 = 1_000;
+// 裁剪余量（ms）：丢弃过老采样时在左缘外多留一段，防止边界抖动。
+const PRUNE_MARGIN_MS: u64 = 2_000;
+
+// 趋势图采样：(时间戳 ms, 值)，按时间戳升序。
+static HIST: Mutex<Vec<(u64, f32)>> = Mutex::new(Vec::new());
 static SMOOTH_MAX: Mutex<f32> = Mutex::new(1.0);
 
-/// 推入一个采样（无数据时推 0）。
-pub fn push(v: f32) {
+/// 推入一个采样（无数据时推 0），带当前时刻（ms）。丢弃已滑出左缘的采样。
+pub fn push(v: f32, now_ms: u64) {
     let mut h = HIST.lock().unwrap();
-    if h.len() >= N {
+    h.push((now_ms, v));
+    let cutoff = now_ms.saturating_sub(EDGE_DELAY_MS + WINDOW_MS + PRUNE_MARGIN_MS);
+    while h.first().map(|&(t, _)| t < cutoff).unwrap_or(false) {
         h.remove(0);
     }
-    h.push(v);
+    // 安全上限：异常增长时兜底裁剪（正常 ~1Hz 下约 75 条）
+    const MAX_SAMPLES: usize = 300;
+    let len = h.len();
+    if len > MAX_SAMPLES {
+        h.drain(0..len - MAX_SAMPLES);
+    }
 }
 
 static TEMPS: Mutex<Vec<f32>> = Mutex::new(Vec::new());
@@ -285,8 +303,9 @@ pub fn build_link(w: u32, h: u32, link_h: u32, state: u32, phase: f32) -> Vec<u8
 }
 
 /// 生成 w×h 的 RGBA 位图。phase∈[0,1) 用于光点呼吸；accent 为线/面积主色；
-/// scroll∈[0,1] 为曲线自上次推入采样以来左移的「采样宽度」比例，实现平滑滚动。
-pub fn build(w: u32, h: u32, phase: f32, accent: (u8, u8, u8), scroll: f32) -> Vec<u8> {
+/// now_ms 为当前时刻（ms）：x 轴按真实时间定位（匀速滚动、与采样抖动无关），
+/// 右缘对应 now - EDGE_DELAY_MS（最新采样在右缘外侧待命、平滑滑入）。
+pub fn build(w: u32, h: u32, phase: f32, accent: (u8, u8, u8), now_ms: u64) -> Vec<u8> {
     let mut buf = vec![0u8; w as usize * h as usize * 4];
     let hist = HIST.lock().unwrap();
     let n = hist.len();
@@ -298,7 +317,7 @@ pub fn build(w: u32, h: u32, phase: f32, accent: (u8, u8, u8), scroll: f32) -> V
     let span = bot - top;
 
     // 平滑纵轴上限，避免刻度跳动
-    let raw_max = hist.iter().cloned().fold(0.0f32, f32::max).max(1.0);
+    let raw_max = hist.iter().map(|&(_, v)| v).fold(0.0f32, f32::max).max(1.0);
     {
         let mut sm = SMOOTH_MAX.lock().unwrap();
         *sm = *sm * 0.85 + raw_max * 0.15;
@@ -308,34 +327,40 @@ pub fn build(w: u32, h: u32, phase: f32, accent: (u8, u8, u8), scroll: f32) -> V
     }
     let ymax = *SMOOTH_MAX.lock().unwrap();
 
-    // scroll∈[0,1]：曲线自上次推入采样以来已左移的采样宽度比例。
-    //
-    // 延迟一个采样宽度（下式的 -1.0）：图表右缘对应「一个采样间隔之前」的时刻，
-    // 最新采样始终在右缘外侧待命，右缘取值是「次新↔最新」两采样的插值。于是新采样
-    // 到来时右缘（及呼吸光点）不再突跳，而是在一个间隔内平滑滑入——用约 1s 的延迟
-    // 换来零跳变。代价：右缘显示的值平均滞后半个间隔（可接受，精确值见大数字）。
-    //
-    // 像素 x 对应采样索引 i = x/slot + scroll - 1；i<0 保持最旧值（左缘），i>=n-1 保持最新值。
-    let slot = (w - 1) as f32 / (n - 1) as f32;
-    let scroll = scroll.clamp(0.0, 1.0);
-    let value_at_x = |x: f32| -> f32 {
-        let i = x / slot + scroll - 1.0;
-        if i <= 0.0 {
-            return hist[0];
+    // 时间轴定位：右缘 t_right = now - 延迟，左缘 t_left = t_right - 窗口。
+    // 像素 x 对应时刻 t = t_left + (x/(w-1))·窗口；取值对采样做分段线性插值，
+    // 首/末采样之外水平延伸（值不变即直线）。位置纯由真实时间决定 → 滚动匀速，
+    // 与采样时刻抖动无关，彻底消除旧「scroll 随每次推入归零」的锯齿卡顿。
+    let window = WINDOW_MS as f64;
+    let t_right = now_ms.saturating_sub(EDGE_DELAY_MS) as f64;
+    let t_left = t_right - window;
+    let denom = (w - 1) as f64;
+    let t_first = hist[0].0 as f64;
+    let t_last = hist[n - 1].0 as f64;
+    let value_at_x = |x: u32| -> f32 {
+        let t = t_left + (x as f64 / denom) * window;
+        if t <= t_first {
+            return hist[0].1;
         }
-        if i >= (n - 1) as f32 {
-            return hist[n - 1];
+        if t >= t_last {
+            return hist[n - 1].1;
         }
-        let i0 = i.floor() as usize;
-        let i1 = (i0 + 1).min(n - 1);
-        let f = i - i0 as f32;
-        hist[i0] * (1.0 - f) + hist[i1] * f
+        // 采样按时间升序且稀疏（~1Hz），线性扫描定位 t 所落区间
+        let mut i = 0usize;
+        while i + 1 < n && (hist[i + 1].0 as f64) <= t {
+            i += 1;
+        }
+        let (ta, va) = hist[i];
+        let (tb, vb) = hist[i + 1];
+        let dt = tb.saturating_sub(ta).max(1) as f64;
+        let f = (((t - ta as f64) / dt) as f32).clamp(0.0, 1.0);
+        va + (vb - va) * f
     };
 
     // 逐列画面积 + 折线
     let mut last_y = bot;
     for x in 0..w {
-        let v = value_at_x(x as f32);
+        let v = value_at_x(x);
         let y = bot - (v / ymax) * span;
         // 面积：从曲线向下渐变填充
         let ytop = y.max(top) as i32;
@@ -474,25 +499,26 @@ mod tests {
         save_bmp(&path, &sheet, cw, total_h);
     }
 
-    /// 滚动冒烟测试：不同 scroll 值不 panic、缓冲区尺寸正确，且 scroll 确实改变曲线。
+    /// 时间轴滚动冒烟测试：不同 now_ms 不 panic、缓冲区尺寸正确，且曲线随时间
+    /// 推移而改变（验证按真实时间匀速滚动生效）。
     #[test]
-    fn build_scroll_smoke() {
+    fn build_time_scroll_smoke() {
         let w = 100u32;
         let h = 40u32;
-        // 推入递增采样形成斜坡曲线（n>=2 才会真正绘制）
+        let base = 1_000_000u64;
+        // 推入递增采样、每隔 1000ms 一个，形成斜坡曲线（n>=2 才会真正绘制）
         for i in 0..10 {
-            push(i as f32);
+            push(i as f32, base + i * 1000);
         }
         let accent = (255u8, 122u8, 61u8);
-        let a = build(w, h, 0.0, accent, 0.0);
-        let b = build(w, h, 0.0, accent, 0.5);
-        let c = build(w, h, 0.0, accent, 1.0);
+        // now1：右缘恰对齐最新采样；now2：再推进 5000ms → 曲线应左移改变
+        let now1 = base + 9 * 1000 + EDGE_DELAY_MS;
+        let now2 = now1 + 5000;
+        let a = build(w, h, 0.0, accent, now1);
+        let b = build(w, h, 0.0, accent, now2);
         let size = (w * h * 4) as usize;
         assert_eq!(a.len(), size);
         assert_eq!(b.len(), size);
-        assert_eq!(c.len(), size);
-        // 斜坡数据下，不同 scroll 应得到不同曲线（验证滚动生效）
-        assert_ne!(a, b, "scroll 0 与 0.5 的曲线应不同");
-        assert_ne!(b, c, "scroll 0.5 与 1.0 的曲线应不同");
+        assert_ne!(a, b, "不同 now_ms 应得到不同曲线（时间轴滚动生效）");
     }
 }
