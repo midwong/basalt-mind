@@ -168,6 +168,15 @@ pub(crate) mod ffi {
     #[link(name = "shell32")]
     unsafe extern "system" {
         pub fn Shell_NotifyIconW(msg: u32, data: *const NOTIFYICONDATAW) -> i32;
+        // 模型名链接：用系统默认浏览器打开服务地址（verb="open" + http(s) URL）
+        pub fn ShellExecuteW(
+            hwnd: *mut c_void,
+            verb: *const u16,
+            file: *const u16,
+            params: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
     }
 
     #[link(name = "kernel32")]
@@ -247,6 +256,7 @@ const LR_LOADFROMFILE: u32 = 0x0010;
 const LR_DEFAULTSIZE: u32 = 0x0040;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
+const SW_SHOWNORMAL: i32 = 1; // ShellExecuteW 显示方式：正常窗口
 
 const ID_SHOW: usize = 101;
 const ID_TOP: usize = 102;
@@ -1316,14 +1326,26 @@ fn main() {
             let Some(ui) = ui.upgrade() else { return };
             // 以 UI 当前状态为准取反：双击状态机（展开→折叠→球→bar）只改 ui.collapsed，
             // 若这里翻 settings 里的旧值会与 UI 脱节，导致第一次点击“空翻”无可见变化
-            let collapsed = !ui.get_collapsed();
+            let settings_open = *show_settings.borrow();
+            let collapsed = if settings_open {
+                // 设置面板打开时点折叠 = 退出设置并直接折成 bar
+                //（与双击「展开→折叠」效果一致，无需先点「取消」）
+                *show_settings.borrow_mut() = false;
+                ui.set_show_settings(false);
+                ui.set_cfg_opacity(settings_rc.borrow().opacity as f32);
+                true
+            } else {
+                !ui.get_collapsed()
+            };
             {
                 let mut s = settings_rc.borrow_mut();
                 s.collapsed = collapsed;
                 settings::save(&s);
             }
             ui.set_collapsed(collapsed);
-            dlog(&format!("cb collapsed={collapsed}"));
+            dlog(&format!(
+                "cb collapsed={collapsed} settings_open={settings_open}"
+            ));
             apply_size(&ui, *show_settings.borrow());
         }
     });
@@ -1481,6 +1503,31 @@ fn main() {
                 dlog(&format!("browse script selected: {path}"));
                 ui.set_cfg_script(path.into());
             }
+        }
+    });
+
+    // 模型名链接：用系统默认浏览器打开配置中的服务地址（以已保存的 base_url 为准）
+    ui.on_model_link_click({
+        let settings_rc = settings_rc.clone();
+        move || {
+            let url = settings_rc.borrow().base_url.clone();
+            dlog(&format!("model link click -> {url}"));
+            if url.is_empty() {
+                return;
+            }
+            let op = w16("open");
+            let url_w = w16(&url);
+            let ret = unsafe {
+                ffi::ShellExecuteW(
+                    MAIN_HWND.load(Ordering::Relaxed) as *mut c_void,
+                    op.as_ptr(),
+                    url_w.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            dlog(&format!("shell execute ret={ret}")); // >32 = 成功
         }
     });
 

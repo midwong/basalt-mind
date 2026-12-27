@@ -164,6 +164,7 @@ export component MainWindow inherits Window {
     callback start-drag();
     callback launch-click();
     callback browse-script();
+    callback model-link-click(); // 模型名链接：用浏览器打开配置中的服务地址
 
     if !root.in-ball : card := Rectangle {
         x: 12px;
@@ -278,9 +279,41 @@ export component MainWindow inherits Window {
                 // 模型行：名称 + 量化 + 模态标识 + 投机解码参数（两行，避免单行溢出）
                 VerticalLayout {
                     spacing: 2px;
-                    Text {
-                        text: root.model-text; color: #E6E6EC; font-size: 12px; font-weight: 700;
-                        overflow: elide; height: 16px; vertical-alignment: center;
+                    // 模型名：链接样式——单击用浏览器打开配置中的服务地址；
+                    // 悬停呈浏览器链接态（手型光标 + 下划线），宽度贴合文字
+                    Rectangle {
+                        height: 16px;
+                        // 布局把文字放到自然宽度（超长时 elide 占满行宽），
+                        // TouchArea/下划线读取文字宽度，悬停热区与下划线同文字等宽。
+                        // 弹簧 horizontal-stretch:1 吸收剩余行宽——布局算法在无人 stretch
+                        // 时会把剩余空间均分给子元素，Text 独占布局就会被拉满整行
+                        HorizontalLayout {
+                            model-name-text := Text {
+                                text: root.model-text;
+                                color: #6FB7FF; // 链接蓝（与刷新间隔滑块同色系）
+                                font-size: 12px; font-weight: 700;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; } // 弹簧：吃掉剩余宽度
+                        }
+                        model-ta := TouchArea {
+                            // x 必须显式归零：width 绑定到元素属性时编译器会给出
+                            // 非零 x 偏移（探针实测右偏 70 逻辑像素），热区/下划线会错位
+                            x: 0px;
+                            width: model-name-text.width;
+                            height: 100%;
+                            mouse-cursor: pointer; // 手型光标（Windows IDC_HAND）
+                            clicked => { root.model-link-click(); }
+                        }
+                        Rectangle { // 悬停下划线（浏览器链接样式）
+                            x: 0px;
+                            width: model-name-text.width;
+                            y: parent.height - 1px;
+                            height: 1px;
+                            background: #6FB7FF;
+                            visible: model-ta.has-hover;
+                        }
                     }
                     HorizontalLayout {
                         height: 14px;
