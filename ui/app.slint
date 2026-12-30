@@ -108,6 +108,8 @@ export component MainWindow inherits Window {
     in property <string> vram-text: "-";
     in property <string> ram-text: "-";
     in property <string> gpu-text: "-";
+    in property <string> cpu-text: "-";   // CPU 功耗（估算）
+    in property <string> total-text: "-"; // 整机功耗（GPU 实测 + 估算）
     in property <string> log-text: "";
     in property <color> log-color: #77777F;
     in property <string> conn-text: "连接中…"; // 连接状态辅助文本：未连接 / 连接中… / 已连接
@@ -154,6 +156,26 @@ export component MainWindow inherits Window {
     in property <string> launch-hint: "";
     in property <color> launch-hint-color: #84848F;
 
+    // ── 国际化文案（Rust 侧按当前语言写入；默认中文） ──
+    in property <string> i18n-vram: "显存";
+    in property <string> i18n-ram: "内存";
+    in property <string> i18n-total: "整机";
+    in property <string> i18n-status: "状态";
+    in property <string> i18n-service-url: "服务地址";
+    in property <string> i18n-api-key: "API 密钥";
+    in property <string> i18n-opacity: "透明度";
+    in property <string> i18n-refresh: "刷新间隔";
+    in property <string> i18n-autostart: "开机自启";
+    in property <string> i18n-autostart-on: "已开启";
+    in property <string> i18n-autostart-off: "已关闭";
+    in property <string> i18n-launch-script: "启动脚本";
+    in property <string> i18n-choose: "选择";
+    in property <string> i18n-cancel: "取消";
+    in property <string> i18n-save: "保存";
+    in property <string> i18n-language: "语言";
+    in property <string> launch-btn-text: "启动";
+    in-out property <string> cur-lang: "zh"; // 当前语言（zh/en），语言选项卡高亮用（内部可写）
+
     // ── 回调（Rust 侧实现） ──
     callback toggle-topmost();
     callback toggle-collapse();
@@ -165,6 +187,7 @@ export component MainWindow inherits Window {
     callback launch-click();
     callback browse-script();
     callback model-link-click(); // 模型名链接：用浏览器打开配置中的服务地址
+    callback lang-changed(string); // 语言选项卡点击：Rust 侧切换语言并刷新全部文案
 
     if !root.in-ball : card := Rectangle {
         x: 12px;
@@ -343,7 +366,7 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                StatRow { label: "状态"; value: root.status-text; value-color: root.status-color; }
+                StatRow { label: root.i18n-status; value: root.status-text; value-color: root.status-color; }
 
                 // 速度大数字
                 HorizontalLayout {
@@ -389,45 +412,58 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // 上下文圆环 + 右侧显存/GPU
+                // 上下文圆环 + 右侧显存/内存/GPU/CPU/整机功耗 + 温度趋势
                 HorizontalLayout {
-                    height: 64px;
+                    height: 82px;
                     spacing: 12px;
-                    // 圆环：中心显示 used/total 换行 百分比
-                    Rectangle {
+                    // 圆环：中心显示 used/total 换行 百分比（外包一层布局固定 64px，不随区域拉高）
+                    VerticalLayout {
                         width: 64px;
-                        height: 64px;
-                        Image { source: root.ctx-ring; width: 100%; height: 100%; }
-                        Text {
-                            text: root.ctx-line1;
-                            color: #E6E6EC; font-size: 8px; font-weight: 700;
-                            horizontal-alignment: center; vertical-alignment: center;
-                            width: 100%; height: 13px; y: 22px;
-                        }
-                        Text {
-                            text: root.ctx-line2;
-                            color: root.ctx-color; font-size: 9px;
-                            horizontal-alignment: center; vertical-alignment: center;
-                            width: 100%; height: 13px; y: 35px;
+                        alignment: center;
+                        Rectangle {
+                            width: 64px;
+                            height: 64px;
+                            Image { source: root.ctx-ring; width: 100%; height: 100%; }
+                            Text {
+                                text: root.ctx-line1;
+                                color: #E6E6EC; font-size: 8px; font-weight: 700;
+                                horizontal-alignment: center; vertical-alignment: center;
+                                width: 100%; height: 13px; y: 22px;
+                            }
+                            Text {
+                                text: root.ctx-line2;
+                                color: root.ctx-color; font-size: 9px;
+                                horizontal-alignment: center; vertical-alignment: center;
+                                width: 100%; height: 13px; y: 35px;
+                            }
                         }
                     }
-                    // 右侧：显存 / GPU / 温度趋势
+                    // 右侧：显存/内存 → GPU → CPU/整机功耗 → 温度趋势
                     VerticalLayout {
                         alignment: center;
                         spacing: 3px;
+                        // ── 网格对齐：标签(30) 值1(58) 标签(30) 值2(弹性)；右栏 228px，值2 ≈ 92px ──
                         HorizontalLayout {
                             height: 18px;
                             spacing: 6px;
-                            Text { text: "显存"; width: 32px; color: #84848F; font-size: 10px; vertical-alignment: center; }
-                            Text { text: root.vram-text; color: #84848F; font-size: 10px; vertical-alignment: center; overflow: elide; }
-                            Text { text: "内存"; width: 32px; color: #84848F; font-size: 10px; vertical-alignment: center; }
-                            Text { text: root.ram-text; color: #84848F; font-size: 10px; vertical-alignment: center; overflow: elide; }
+                            Text { text: root.i18n-vram; width: 30px; color: #84848F; font-size: 10px; vertical-alignment: center; }
+                            Text { text: root.vram-text; width: 58px; color: #84848F; font-size: 10px; vertical-alignment: center; overflow: elide; }
+                            Text { text: root.i18n-ram; width: 30px; color: #84848F; font-size: 10px; vertical-alignment: center; }
+                            Text { text: root.ram-text; horizontal-stretch: 1; color: #84848F; font-size: 10px; vertical-alignment: center; overflow: elide; }
                         }
                         HorizontalLayout {
                             height: 18px;
                             spacing: 6px;
-                            Text { text: "GPU"; width: 32px; color: #84848F; font-size: 10px; vertical-alignment: center; }
-                            Text { text: root.gpu-text; color: #84848F; font-size: 10px; vertical-alignment: center; overflow: elide; }
+                            Text { text: "GPU"; width: 30px; color: #84848F; font-size: 10px; vertical-alignment: center; }
+                            Text { text: root.gpu-text; horizontal-stretch: 1; color: #84848F; font-size: 10px; vertical-alignment: center; overflow: elide; }
+                        }
+                        HorizontalLayout {
+                            height: 18px;
+                            spacing: 6px;
+                            Text { text: "CPU"; width: 30px; color: #84848F; font-size: 10px; vertical-alignment: center; }
+                            Text { text: root.cpu-text; width: 58px; color: #84848F; font-size: 10px; vertical-alignment: center; overflow: elide; }
+                            Text { text: root.i18n-total; width: 30px; color: #84848F; font-size: 10px; vertical-alignment: center; }
+                            Text { text: root.total-text; horizontal-stretch: 1; color: #84848F; font-size: 10px; vertical-alignment: center; overflow: elide; }
                         }
                         Rectangle {
                             height: 14px;
@@ -453,11 +489,68 @@ export component MainWindow inherits Window {
                 padding-right: 14px;
                 padding-bottom: 6px;
                 spacing: 4px;
+                // 语言切换选项卡（中文 / English）
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 8px;
+                    Text { text: root.i18n-language; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
+                    Rectangle {
+                        width: 140px;
+                        height: 24px;
+                        background: #22222C;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #FFFFFF30;
+                        HorizontalLayout {
+                            padding: 2px;
+                            spacing: 2px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                border-radius: 4px;
+                                background: root.cur-lang == "zh" ? #4A4A58 : transparent;
+                                Text {
+                                    text: "中文";
+                                    color: root.cur-lang == "zh" ? #EDEDF2 : #84848F;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    width: 100%;
+                                    height: 100%;
+                                }
+                                TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    clicked => { root.cur-lang = "zh"; root.lang-changed("zh"); }
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                border-radius: 4px;
+                                background: root.cur-lang == "en" ? #4A4A58 : transparent;
+                                Text {
+                                    text: "English";
+                                    color: root.cur-lang == "en" ? #EDEDF2 : #84848F;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    width: 100%;
+                                    height: 100%;
+                                }
+                                TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    clicked => { root.cur-lang = "en"; root.lang-changed("en"); }
+                                }
+                            }
+                        }
+                    }
+                    Rectangle { } // 弹簧
+                }
 
                 HorizontalLayout {
                     height: 26px;
                     spacing: 8px;
-                    Text { text: "服务地址"; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
+                    Text { text: root.i18n-service-url; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
                     Rectangle {
                         background: #FFFFFF1F;
                         border-radius: 6px;
@@ -476,7 +569,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     height: 26px;
                     spacing: 8px;
-                    Text { text: "API 密钥"; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
+                    Text { text: root.i18n-api-key; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
                     Rectangle {
                         background: #FFFFFF1F;
                         border-radius: 6px;
@@ -496,7 +589,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     height: 28px;
                     spacing: 8px;
-                    Text { text: "透明度"; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
+                    Text { text: root.i18n-opacity; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
                     op-slider := Rectangle {
                         height: 20px;
                         Rectangle { // 轨道
@@ -550,7 +643,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     height: 28px;
                     spacing: 8px;
-                    Text { text: "刷新间隔"; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
+                    Text { text: root.i18n-refresh; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
                     rf-slider := Rectangle {
                         height: 20px;
                         Rectangle { // 轨道
@@ -601,7 +694,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     height: 28px;
                     spacing: 8px;
-                    Text { text: "开机自启"; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
+                    Text { text: root.i18n-autostart; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
                     Rectangle { // switch 容器：固定宽度，紧跟标签左对齐（不被布局拉伸）
                         width: 36px;
                         Rectangle { // 轨道
@@ -627,7 +720,7 @@ export component MainWindow inherits Window {
                     }
                     Rectangle { } // 弹簧：把状态文字推到最右
                     Text {
-                        text: root.cfg-autostart ? "已开启" : "已关闭";
+                        text: root.cfg-autostart ? root.i18n-autostart-on : root.i18n-autostart-off;
                         width: 40px;
                         color: #C8C8D2;
                         font-size: 11px;
@@ -640,7 +733,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     height: 26px;
                     spacing: 8px;
-                    Text { text: "启动脚本"; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
+                    Text { text: root.i18n-launch-script; width: 64px; color: #84848F; font-size: 11px; vertical-alignment: center; }
                     Rectangle {
                         background: #FFFFFF1F;
                         border-radius: 6px;
@@ -662,7 +755,7 @@ export component MainWindow inherits Window {
                         border-width: 1px;
                         border-color: #FFFFFF30;
                         Text {
-                            text: "选择";
+                            text: root.i18n-choose;
                             color: #EDEDF2;
                             font-size: 11px;
                             horizontal-alignment: center;
@@ -681,11 +774,7 @@ export component MainWindow inherits Window {
                     height: 30px;
                     spacing: 8px;
                     SmallBtn {
-                        text: root.launch-phase == 2 ? "卸载"
-                            : root.launch-phase == 1 ? "启动中…"
-                            : root.launch-phase == 3 ? "卸载中…"
-                            : root.launch-phase == 4 ? "运行中"
-                            : "启动";
+                        text: root.launch-btn-text;
                         btn-enabled: root.launch-phase == 0 || root.launch-phase == 2;
                         activated => { root.launch-click(); }
                     }
@@ -702,8 +791,8 @@ export component MainWindow inherits Window {
                     height: 36px;
                     spacing: 8px;
                     Rectangle { } // 弹簧
-                    SmallBtn { text: "取消"; activated => { root.cancel-settings(); } }
-                    SmallBtn { text: "保存"; primary: true; activated => { root.save-settings(); } }
+                    SmallBtn { text: root.i18n-cancel; activated => { root.cancel-settings(); } }
+                    SmallBtn { text: root.i18n-save; primary: true; activated => { root.save-settings(); } }
                 }
             }
 

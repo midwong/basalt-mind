@@ -13,3 +13,7 @@
 # 临时 / 诊断文件
 nul
 *.log
+
+# 运行时本地产物（APPDATA 缺失时回退到 cwd）
+/BasaltMindRs
+/%SystemDrive%

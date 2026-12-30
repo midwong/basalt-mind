@@ -4,6 +4,9 @@
 // 转 Running，按钮变「卸载」；点击「卸载」后台安全结束进程树：
 // 先优雅发关闭消息，1.2s 内未退出再强杀。脚本进程应前台运行引擎
 // （引擎作为脚本的子进程，才能随进程树一起卸载）。
+//
+// 提示文案以 HintSpec 结构化保存，显示时（hint()）按当前语言格式化，
+// 因此运行中切换语言也能正确翻译。
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -25,9 +28,22 @@ pub enum Phase {
     Stopping,
 }
 
+/// 结构化提示：保存键 + 动态参数，显示时按当前语言格式化
+#[derive(Debug, Clone)]
+pub enum HintSpec {
+    None,
+    NoScript,
+    ScriptMissing(String),
+    BadExt,
+    Waiting,
+    StartFailed(String),
+    Unloading,
+    ChildExited,
+}
+
 pub struct Launcher {
     phase: Phase,
-    hint: String,
+    hint: HintSpec,
     child: Option<Child>,
     /// 引擎已在外部运行（非本面板拉起）：Idle 且无子进程但 SSE 已连接。
     /// 此时既不能重复启动（端口冲突），也无法卸载（进程不属于本面板），按钮禁用显示「运行中」。
@@ -38,7 +54,7 @@ impl Launcher {
     pub fn new() -> Self {
         Launcher {
             phase: Phase::Idle,
-            hint: String::new(),
+            hint: HintSpec::None,
             child: None,
             external: false,
         }
@@ -48,8 +64,19 @@ impl Launcher {
         self.phase
     }
 
-    pub fn hint(&self) -> &str {
-        &self.hint
+    /// 当前语言的提示文案（带参数者在此格式化）
+    pub fn hint(&self) -> String {
+        let s = crate::i18n::t();
+        match &self.hint {
+            HintSpec::None => String::new(),
+            HintSpec::NoScript => s.hint_no_script.to_string(),
+            HintSpec::ScriptMissing(p) => s.hint_script_missing.replace("{}", p),
+            HintSpec::BadExt => s.hint_bad_ext.to_string(),
+            HintSpec::Waiting => s.hint_waiting.to_string(),
+            HintSpec::StartFailed(e) => s.hint_start_failed.replace("{}", e),
+            HintSpec::Unloading => s.hint_unloading.to_string(),
+            HintSpec::ChildExited => s.hint_child_exited.to_string(),
+        }
     }
 
     /// 引擎是否已在外部运行（非本面板拉起）
@@ -64,12 +91,12 @@ impl Launcher {
         }
         let path = script.trim();
         if path.is_empty() {
-            self.hint = "请先填写启动脚本路径".into();
+            self.hint = HintSpec::NoScript;
             return;
         }
         let p = Path::new(path);
         if !p.exists() {
-            self.hint = format!("脚本不存在：{path}");
+            self.hint = HintSpec::ScriptMissing(path.to_string());
             return;
         }
         let ext = p
@@ -89,7 +116,7 @@ impl Launcher {
                 c
             }
             _ => {
-                self.hint = "仅支持 .cmd / .bat / .ps1 脚本".into();
+                self.hint = HintSpec::BadExt;
                 return;
             }
         };
@@ -108,11 +135,11 @@ impl Launcher {
                 let pid = child.id();
                 self.child = Some(child);
                 self.phase = Phase::Starting;
-                self.hint = "等待引擎响应…".into();
+                self.hint = HintSpec::Waiting;
                 crate::dlog(&format!("launch spawn pid={pid} script={path}"));
             }
             Err(e) => {
-                self.hint = format!("启动失败：{e}");
+                self.hint = HintSpec::StartFailed(e.to_string());
                 crate::dlog(&format!("launch spawn failed: {e}"));
             }
         }
@@ -126,7 +153,7 @@ impl Launcher {
         };
         let pid = child.id();
         self.phase = Phase::Stopping;
-        self.hint = "正在卸载引擎…".into();
+        self.hint = HintSpec::Unloading;
         crate::dlog(&format!("launch unload pid={pid}"));
         std::thread::spawn(move || {
             // 1) 优雅：向进程树发关闭消息（GUI 进程有效；纯控制台进程无感）
@@ -167,11 +194,11 @@ impl Launcher {
                 match self.phase {
                     Phase::Starting => {
                         self.phase = Phase::Idle;
-                        self.hint = "启动失败：脚本进程已退出".into();
+                        self.hint = HintSpec::ChildExited;
                     }
                     _ => {
                         self.phase = Phase::Idle;
-                        self.hint.clear();
+                        self.hint = HintSpec::None;
                     }
                 }
                 crate::dlog("launch child exited");
@@ -181,7 +208,7 @@ impl Launcher {
         }
         if self.phase == Phase::Starting && connected {
             self.phase = Phase::Running;
-            self.hint.clear();
+            self.hint = HintSpec::None;
             changed = true;
         }
         // 外部引擎判定：阶段刚变化的同一轮跳过，避免卸载自家引擎后

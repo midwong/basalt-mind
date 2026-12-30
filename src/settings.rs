@@ -15,12 +15,15 @@ pub struct Settings {
     #[serde(default = "def_refresh")] pub refresh_ms: i32,
     /// 引擎启动脚本路径（.cmd / .bat / .ps1），空 = 未配置
     #[serde(default)] pub launch_script: String,
+    /// 界面语言："zh" / "en"，默认中文
+    #[serde(default = "def_lang")] pub lang: String,
 }
 
 fn def_topmost() -> bool { true }
 fn def_url() -> String { "http://127.0.0.1:8080".into() }
 fn def_opacity() -> f64 { 0.7 }
 fn def_refresh() -> i32 { 1000 }
+fn def_lang() -> String { "zh".into() }
 
 impl Default for Settings {
     fn default() -> Self {
@@ -35,6 +38,7 @@ impl Default for Settings {
             opacity: 0.7,
             refresh_ms: 1000,
             launch_script: String::new(),
+            lang: def_lang(),
         }
     }
 }

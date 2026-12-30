@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use chrono::TimeZone;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use slint::{Color, PhysicalPosition, Timer, TimerMode};
+use slint::{Color, Timer, TimerMode};
 
 slint::include_modules!();
 
@@ -19,6 +19,8 @@ mod settings;
 mod state;
 mod chart;
 mod launcher;
+mod power;
+mod i18n;
 
 use sse::StreamMsg;
 use settings::Settings;
@@ -162,7 +164,9 @@ pub(crate) mod ffi {
         pub fn PostMessageW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> i32;
         pub fn IsWindowVisible(hwnd: *mut c_void) -> i32;
         pub fn MonitorFromWindow(hwnd: *mut c_void, flags: u32) -> *mut c_void;
+        pub fn MonitorFromPoint(pt: POINT, flags: u32) -> *mut c_void;
         pub fn GetMonitorInfoW(hmonitor: *mut c_void, info: *mut MONITORINFO) -> i32;
+        pub fn GetSystemMetrics(index: i32) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -256,7 +260,13 @@ const LR_LOADFROMFILE: u32 = 0x0010;
 const LR_DEFAULTSIZE: u32 = 0x0040;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
+const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
 const SW_SHOWNORMAL: i32 = 1; // ShellExecuteW 显示方式：正常窗口
+// GetSystemMetrics 虚拟屏幕索引（多屏合并后的总桌面区域）
+const SM_XVIRTUALSCREEN: i32 = 76;
+const SM_YVIRTUALSCREEN: i32 = 77;
+const SM_CXVIRTUALSCREEN: i32 = 78;
+const SM_CYVIRTUALSCREEN: i32 = 79;
 
 const ID_SHOW: usize = 101;
 const ID_TOP: usize = 102;
@@ -321,9 +331,9 @@ enum TrayMsg {
 }
 
 // 窗口高度常量（与 ui/app.slint 的行高对应）
-const H_EXPANDED: f32 = 342.0; // 贴合内容高度（标题+模型两行+状态+大数字+趋势图+圆环+显存/GPU+日志+底栏），避免底部留白
+const H_EXPANDED: f32 = 360.0; // 贴合内容高度（标题+模型两行+状态+大数字+趋势图+圆环+显存/GPU/CPU/整机功耗+日志+底栏），避免底部留白
 const H_COLLAPSED: f32 = 58.0;
-const H_SETTINGS: f32 = 320.0; // 标题34 + 设置面板262（输入框减矮至26px） + 边距24
+const H_SETTINGS: f32 = 352.0; // 标题34 + 设置面板294（含语言选项卡行） + 边距24
 const W_WINDOW: f32 = 356.0;
 
 /// Basalt 主题橙色（web 版 --accent: #FF7A3D）
@@ -446,6 +456,112 @@ fn get_work_area(hwnd: isize) -> Option<ffi::RECT> {
     }
 }
 
+/// 虚拟屏幕矩形（所有显示器合并，物理像素）
+fn virtual_screen() -> ffi::RECT {
+    unsafe {
+        let l = ffi::GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let t = ffi::GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = ffi::GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let h = ffi::GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        ffi::RECT { l, t, r: l + w, b: t + h }
+    }
+}
+
+/// 窗口矩形是否至少有可操作部分落在虚拟屏幕内。
+/// 隐藏/最小化窗口在 Win32 下的坐标是 (-32000,-32000)，绝不能被当成有效位置持久化或恢复。
+fn rect_on_screen(x: i32, y: i32, w: i32, h: i32) -> bool {
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let vs = virtual_screen();
+    let ox = (x.saturating_add(w).min(vs.r) - x.max(vs.l)).max(0);
+    let oy = (y.saturating_add(h).min(vs.b) - y.max(vs.t)).max(0);
+    ox >= w.min(40) && oy >= h.min(20)
+}
+
+/// 启动时校验 settings 里持久化的位置（尺寸未知，按窗口大致尺寸校验）
+fn saved_pos_valid(x: i32, y: i32) -> bool {
+    rect_on_screen(x, y, W_WINDOW as i32, H_EXPANDED as i32)
+}
+
+/// 主显示器工作区
+fn primary_work_area() -> Option<ffi::RECT> {
+    unsafe {
+        let mon = ffi::MonitorFromPoint(
+            ffi::POINT { x: 0, y: 0 },
+            MONITOR_DEFAULTTOPRIMARY,
+        );
+        if mon.is_null() {
+            return None;
+        }
+        let mut mi = ffi::MONITORINFO {
+            cb_size: std::mem::size_of::<ffi::MONITORINFO>() as u32,
+            rc_monitor: ffi::RECT { l: 0, t: 0, r: 0, b: 0 },
+            rc_work: ffi::RECT { l: 0, t: 0, r: 0, b: 0 },
+            flags: 0,
+        };
+        if ffi::GetMonitorInfoW(mon, &mut mi) == 0 {
+            return None;
+        }
+        Some(mi.rc_work)
+    }
+}
+
+/// 窗口若完全在屏幕外（脏位置 / 显示器被拔掉），拉回主显示器工作区右上角
+fn ensure_on_screen(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let mut r = ffi::RECT { l: 0, t: 0, r: 0, b: 0 };
+        if ffi::GetWindowRect(hwnd as *mut c_void, &mut r) == 0 {
+            return;
+        }
+        let w = r.r - r.l;
+        let h = r.b - r.t;
+        if rect_on_screen(r.l, r.t, w, h) {
+            return;
+        }
+        let work = get_work_area(hwnd)
+            .or_else(primary_work_area)
+            .unwrap_or(ffi::RECT { l: 0, t: 0, r: 1280, b: 720 });
+        let x = clamp_i32(work.r - w - 16, work.l, work.r - w);
+        let y = clamp_i32(work.t + 16, work.t, work.b - h);
+        ffi::SetWindowPos(
+            hwnd as *mut c_void,
+            std::ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | 0x0004 | SWP_NOACTIVATE, // NOSIZE | NOZORDER | NOACTIVATE
+        );
+        dlog(&format!(
+            "ensure_on_screen: moved from ({},{}) to ({x},{y})",
+            r.l, r.t
+        ));
+    }
+}
+
+/// 持久化窗口位置：仅在窗口真实可见且位置在屏幕内时写入，
+/// 避免隐藏态（坐标 -32000）或离屏位置被保存，导致下次启动窗口“消失”。
+fn persist_window_pos(s: &mut Settings) {
+    let h = MAIN_HWND.load(Ordering::Relaxed);
+    if h == 0 || !window_visible() {
+        return;
+    }
+    unsafe {
+        let mut r = ffi::RECT { l: 0, t: 0, r: 0, b: 0 };
+        if ffi::GetWindowRect(h as *mut c_void, &mut r) == 0 {
+            return;
+        }
+        if rect_on_screen(r.l, r.t, r.r - r.l, r.b - r.t) {
+            s.left = Some(r.l);
+            s.top = Some(r.t);
+        }
+    }
+}
+
 /// 诊断日志（%TEMP%\basaltmind_rs.log）
 fn dlog(msg: &str) {
     use std::io::Write;
@@ -556,18 +672,18 @@ fn update_conn_icon(ui: &MainWindow) {
     let (phase, label, col) = match state {
         1 => (
             ((now % CONN_LOOP_MS) as f32) / CONN_LOOP_MS as f32,
-            "连接中…",
+            i18n::t().conn_connecting.to_string(),
             color(47, 111, 237),
         ), // #2F6FED 品牌蓝
         2 => {
             let since = now.saturating_sub(CONN_SINCE.load(Ordering::Relaxed));
             (
                 ((since as f32) / CONN_FADE_MS as f32).min(1.0),
-                "已连接",
+                i18n::t().conn_connected.to_string(),
                 color(31, 157, 85),
             )
         } // #1F9D55 成功绿
-        _ => (0.0, "未连接", color(138, 143, 152)), // #8A8F98 中性灰
+        _ => (0.0, i18n::t().conn_disconnected.to_string(), color(138, 143, 152)), // #8A8F98 中性灰
     };
     // 静态状态相位不变时跳过重绘（未连接、已连接淡入完成）
     let key = (state as u64) << 16 | ((phase * 200.0).round() as u64);
@@ -612,7 +728,7 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
         if has_model {
             snap.engine.model.clone()
         } else {
-            "未加载模型".to_string()
+            i18n::t().no_model.to_string()
         }
         .into(),
     );
@@ -670,20 +786,20 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
     ui.set_spec_text(spec_text.into());
 
     let status = if busy {
-        let mut t = "生成中".to_string();
+        let mut t = i18n::t().generating.to_string();
         if let Some(p) = &snap.live.phase {
             if !p.is_empty() {
                 t.push_str(&format!(" · {p}"));
             }
         }
         if snap.live.queued > 0 {
-            t.push_str(&format!(" · 排队 {}", snap.live.queued));
+            t.push_str(&format!(" · {}", i18n::t().queued.replace("{}", &snap.live.queued.to_string())));
         }
         t
     } else if snap.live.queued > 0 {
-        format!("排队 {}", snap.live.queued)
+        i18n::t().queued.replace("{}", &snap.live.queued.to_string())
     } else {
-        "空闲".to_string()
+        i18n::t().idle.to_string()
     };
     ui.set_status_text(status.clone().into());
     ui.set_status_color(if busy {
@@ -708,9 +824,9 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
         if decode.is_none() {
             "decode t/s".to_string()
         } else if snap.live.tok_s.map(|v| v > 0.0).unwrap_or(false) {
-            "decode t/s · 实时".to_string()
+            format!("decode t/s · {}", i18n::t().live)
         } else {
-            "decode t/s · 上次".to_string()
+            format!("decode t/s · {}", i18n::t().last)
         }
         .into(),
     );
@@ -743,9 +859,9 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
             .map(|v| v > 0.0)
             .unwrap_or(false)
         {
-            "prefill t/s · 实时".to_string()
+            format!("prefill t/s · {}", i18n::t().live)
         } else {
-            "prefill t/s · 上次(新token)".to_string()
+            format!("prefill t/s · {}", i18n::t().last_new_token)
         }
         .into(),
     );
@@ -832,6 +948,22 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
         .into(),
     );
 
+    // 功耗：GPU 实测（SSE hardware.gpus 功耗合计）+ CPU/内存/硬盘/风扇/屏幕估算
+    // → CPU 功耗与整机功耗（推算逻辑见 src/power.rs，全程不走 WMI）
+    let gpu_w = snap.hardware.as_ref().and_then(|hw| {
+        let s: f64 = hw.gpus.iter().filter(|g| g.power > 0.0).map(|g| g.power).sum();
+        if s > 0.0 { Some(s) } else { None }
+    });
+    let ram_total = snap.hardware.as_ref().map(|hw| hw.ram_total).unwrap_or(0);
+    let pwr = power::estimate(gpu_w, ram_total);
+    ui.set_cpu_text(format!("{}W", pwr.cpu_w.round()).into());
+    ui.set_total_text(
+        match pwr.total_w {
+            Some(v) => format!("{}W", v.round()),
+            None => "-".to_string(),
+        }
+        .into(),
+    );
     // GPU 温度柱状条：柱高 + 颜色随温度变化（蓝→青→琥珀→橙→红，类天气预报）
     if let Some(hw) = &snap.hardware {
         if let Some(g) = hw.gpus.first() {
@@ -883,26 +1015,57 @@ fn render_state(data: &str, ui: &MainWindow, last_request: &mut Option<state::Re
 }
 
 /// 同步启动状态到 UI（按钮文案/禁用 + 提示文本/颜色）
+/// 按当前语言把全部 i18n 文案写入 UI（启动 / 切换语言 / 打开设置时调用）。
+fn apply_i18n(ui: &MainWindow) {
+    let s = i18n::t();
+    ui.set_i18n_vram(s.vram.into());
+    ui.set_i18n_ram(s.ram.into());
+    ui.set_i18n_total(s.total.into());
+    ui.set_i18n_status(s.status.into());
+    ui.set_i18n_service_url(s.service_url.into());
+    ui.set_i18n_api_key(s.api_key.into());
+    ui.set_i18n_opacity(s.opacity.into());
+    ui.set_i18n_refresh(s.refresh.into());
+    ui.set_i18n_autostart(s.autostart.into());
+    ui.set_i18n_autostart_on(s.autostart_on.into());
+    ui.set_i18n_autostart_off(s.autostart_off.into());
+    ui.set_i18n_launch_script(s.launch_script.into());
+    ui.set_i18n_choose(s.choose.into());
+    ui.set_i18n_cancel(s.cancel.into());
+    ui.set_i18n_save(s.save.into());
+    ui.set_i18n_language(s.language.into());
+    ui.set_cur_lang(i18n::lang().code().into());
+}
+
 fn sync_launch_ui(ui: &MainWindow, l: &launcher::Launcher) {
     use launcher::Phase;
     // 引擎已在外部运行（非本面板拉起）：无法启动（端口冲突）也无法卸载，
     // 按钮禁用显示「运行中」
+    let s = i18n::t();
     if l.is_external() {
         ui.set_launch_phase(4);
-        ui.set_launch_hint("非本面板启动，无法卸载".into());
+        ui.set_launch_btn_text(s.running.into());
+        ui.set_launch_hint(s.not_ours.into());
         ui.set_launch_hint_color(color(132, 132, 143));
         return;
     }
-    ui.set_launch_phase(match l.phase() {
+    let phase = l.phase();
+    ui.set_launch_phase(match phase {
         Phase::Idle => 0,
         Phase::Starting => 1,
         Phase::Running => 2,
         Phase::Stopping => 3,
     });
+    ui.set_launch_btn_text(match phase {
+        Phase::Idle => s.start.into(),
+        Phase::Starting => s.starting.into(),
+        Phase::Running => s.stop.into(),
+        Phase::Stopping => s.stopping.into(),
+    });
     let hint = l.hint();
     // 仅启动失败提示（Idle 阶段且 hint 非空）标红，其余灰色
-    let failed = l.phase() == Phase::Idle && !hint.is_empty();
-    ui.set_launch_hint(hint.to_string().into());
+    let failed = phase == Phase::Idle && !hint.is_empty();
+    ui.set_launch_hint(hint.into());
     ui.set_launch_hint_color(if failed {
         color(255, 107, 107)
     } else {
@@ -914,9 +1077,10 @@ fn sync_launch_ui(ui: &MainWindow, l: &launcher::Launcher) {
 /// hwnd 为面板窗口句柄（作对话框父窗口，居中且模态）；为 0 时独立弹出。
 fn browse_script_dialog(hwnd: isize) -> Option<String> {
     // 过滤器格式：描述\0模式\0描述\0模式\0\0（双 null 结尾）
-    let filter = "Basalt 启动脚本 (*.cmd;*.bat;*.ps1)\0*.cmd;*.bat;*.ps1\0所有文件\0*.*\0\0";
+    let s = i18n::t();
+    let filter = s.dlg_filter;
     let filter_w: Vec<u16> = filter.encode_utf16().collect();
-    let title_w = w16("选择启动脚本");
+    let title_w = w16(s.dlg_title);
     const MAX_FILE: usize = 512;
     let mut file_buf = vec![0u16; MAX_FILE];
     // OFN_EXPLORER(0x80000) | OFN_FILEMUSTEXIST(0x1000) | OFN_NOCHANGEDIR(0x8)
@@ -1071,10 +1235,11 @@ unsafe fn show_tray_menu(hwnd: *mut c_void) -> usize {
     } else {
         MF_STRING
     };
-    let t1 = w16(if window_visible() { "隐藏窗口" } else { "显示窗口" });
-    let t2 = w16("窗口置顶");
-    let t3 = w16("开机自启");
-    let t4 = w16("退出");
+    let s = i18n::t();
+    let t1 = w16(if window_visible() { s.tray_hide } else { s.tray_show });
+    let t2 = w16(s.tray_topmost);
+    let t3 = w16(s.tray_autostart);
+    let t4 = w16(s.tray_quit);
     ffi::AppendMenuW(menu, MF_STRING, ID_SHOW, t1.as_ptr());
     ffi::AppendMenuW(menu, top, ID_TOP, t2.as_ptr());
     ffi::AppendMenuW(menu, auto, ID_AUTO, t3.as_ptr());
@@ -1151,7 +1316,7 @@ fn spawn_tray(tx: Sender<TrayMsg>, icon_path: std::path::PathBuf) {
         if !hicon.is_null() {
             nid.hicon = hicon;
         }
-        set_tip(&mut nid, "BasaltMind · Basalt 悬浮监控");
+        set_tip(&mut nid, i18n::t().tray_tip);
 
         let added = ffi::Shell_NotifyIconW(NIM_ADD, &nid);
         dlog(&format!("tray add ret={added} hicon={}" , if hicon.is_null() { "null" } else { "ok" }));
@@ -1253,6 +1418,7 @@ fn main() {
     }
 
     let cfg = settings::load();
+    i18n::set_lang(i18n::Lang::from_code(&cfg.lang));
     settings::autostart_apply(cfg.autostart);
     TOPMOST_FLAG.store(cfg.topmost, Ordering::Relaxed);
     AUTOSTART_FLAG.store(cfg.autostart, Ordering::Relaxed);
@@ -1280,6 +1446,7 @@ fn main() {
     let pending_state: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let last_render: Rc<RefCell<Instant>> = Rc::new(RefCell::new(Instant::now()));
     let last_request: Rc<RefCell<Option<state::RequestInfo>>> = Rc::new(RefCell::new(None));
+    let last_state: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let mut last_log_id: i64 = 0;
 
     let (stream_tx, stream_rx) = mpsc::channel::<StreamMsg>();
@@ -1290,9 +1457,22 @@ fn main() {
     let hwnd0: isize = 0; // 占位：真正句柄在 show() 之后取
     MAIN_HWND.store(hwnd0, Ordering::Relaxed);
 
-    // 恢复上次位置
-    if let (Some(l), Some(t)) = (settings_rc.borrow().left, settings_rc.borrow().top) {
-        ui.window().set_position(PhysicalPosition::new(l, t));
+    // 恢复上次位置：先校验是否仍在屏幕内；-32000 之类的隐藏态坐标直接丢弃并清洗设置
+    let pending_pos: Rc<RefCell<Option<(i32, i32)>>> = Rc::new(RefCell::new(None));
+    {
+        let mut s = settings_rc.borrow_mut();
+        match (s.left, s.top) {
+            (Some(l), Some(t)) if saved_pos_valid(l, t) => {
+                *pending_pos.borrow_mut() = Some((l, t));
+            }
+            (Some(l), Some(t)) => {
+                dlog(&format!("discard invalid saved pos ({l},{t})"));
+                s.left = None;
+                s.top = None;
+                settings::save(&s);
+            }
+            _ => {}
+        }
     }
 
     // 初始状态
@@ -1300,6 +1480,7 @@ fn main() {
     ui.set_alpha(settings_rc.borrow().opacity as f32);
     ui.set_top_on(settings_rc.borrow().topmost);
     apply_size(&ui, false);
+    apply_i18n(&ui);
 
     // ── 回调接线 ──
     ui.on_toggle_topmost({
@@ -1355,11 +1536,9 @@ fn main() {
         let settings_rc = settings_rc.clone();
         move || {
             let Some(ui) = ui.upgrade() else { return };
-            let p = ui.window().position();
             {
                 let mut s = settings_rc.borrow_mut();
-                s.left = Some(p.x);
-                s.top = Some(p.y);
+                persist_window_pos(&mut s);
                 settings::save(&s);
             }
             // 用 Slint 自己的 hide()：只是把窗口设为不可见，不销毁窗口，
@@ -1407,6 +1586,7 @@ fn main() {
                 ui.set_cfg_refresh(s.refresh_ms as f32 / 1000.0);
                 ui.set_cfg_autostart(s.autostart);
                 ui.set_cfg_script(s.launch_script.clone().into());
+                apply_i18n(&ui);
                 sync_launch_ui(&ui, &launch_rc.borrow());
             } else {
                 ui.set_cfg_opacity(settings_rc.borrow().opacity as f32);
@@ -1531,11 +1711,39 @@ fn main() {
         }
     });
 
+    // 语言选项卡：切换语言 + 立即持久化 + 刷新全部文案（静态/动态/托盘）
+    ui.on_lang_changed({
+        let ui = ui.as_weak();
+        let settings_rc = settings_rc.clone();
+        let last_state = last_state.clone();
+        let last_request = last_request.clone();
+        let launch_rc = launch_rc.clone();
+        move |lang| {
+            let Some(ui) = ui.upgrade() else { return };
+            let l = i18n::Lang::from_code(&lang.to_string());
+            i18n::set_lang(l);
+            {
+                let mut s = settings_rc.borrow_mut();
+                s.lang = l.code().to_string();
+                settings::save(&s);
+            }
+            apply_i18n(&ui);
+            // 重渲染动态文案（状态 / 速度提示 / 连接 / 托盘简报）
+            if let Some(data) = last_state.borrow().clone() {
+                render_state(&data, &ui, &mut *last_request.borrow_mut());
+            }
+            sync_launch_ui(&ui, &launch_rc.borrow());
+            // 强制重绘连接链路图文字（其缓存键不含语言）
+            LAST_CONN_KEY.store(u64::MAX, Ordering::Relaxed);
+        }
+    });
+
     // ── UI 定时器：托盘消息 + 流数据 + 节流渲染 ──
     let timer_ui = ui.as_weak();
     let timer_settings = settings_rc.clone();
     let show_settings_tick = show_settings.clone();
     let launch_tick = launch_rc.clone();
+    let pending_pos_tick = pending_pos.clone();
     let timer = Timer::default();
     timer.start(
         TimerMode::Repeated,
@@ -1548,6 +1756,21 @@ fn main() {
                 let h = get_hwnd(&ui.window());
                 if h != 0 {
                     MAIN_HWND.store(h, Ordering::Relaxed);
+                    // 用 Win32 物理像素恢复位置，避免 Slint 逻辑/物理坐标换算在高 DPI 下偏移
+                    if let Some((x, y)) = pending_pos_tick.borrow_mut().take() {
+                        unsafe {
+                            ffi::SetWindowPos(
+                                h as *mut c_void,
+                                std::ptr::null_mut(),
+                                x,
+                                y,
+                                0,
+                                0,
+                                SWP_NOSIZE | 0x0004 | SWP_NOACTIVATE, // NOSIZE | NOZORDER | NOACTIVATE
+                            );
+                        }
+                    }
+                    ensure_on_screen(h);
                     set_topmost(h, timer_settings.borrow().topmost);
                     // 窗口图标（任务栏/Alt-Tab）
                     unsafe {
@@ -1614,6 +1837,7 @@ fn main() {
                                 MAIN_HWND.store(get_hwnd(&ui.window()), Ordering::Relaxed);
                             }
                             apply_size(&ui, *show_settings_tick.borrow());
+                            ensure_on_screen(MAIN_HWND.load(Ordering::Relaxed));
                             set_topmost(MAIN_HWND.load(Ordering::Relaxed), timer_settings.borrow().topmost);
                             dlog("tray show");
                         }
@@ -1634,11 +1858,9 @@ fn main() {
                         settings::autostart_apply(s.autostart);
                     }
                     TrayMsg::Exit => {
-                        let p = ui.window().position();
                         {
                             let mut s = timer_settings.borrow_mut();
-                            s.left = Some(p.x);
-                            s.top = Some(p.y);
+                            persist_window_pos(&mut s);
                             settings::save(&s);
                         }
                         EXIT_FLAG.store(true, Ordering::Relaxed);
@@ -1665,9 +1887,9 @@ fn main() {
                             CONN_SINCE.store(now_ms(), Ordering::Relaxed);
                         }
                         update_tray_tip(if on {
-                            "BasaltMind · 已连接"
+                            i18n::t().tray_connected
                         } else {
-                            "BasaltMind · 未连接"
+                            i18n::t().tray_disconnected
                         });
                     }
                 }
@@ -1679,6 +1901,7 @@ fn main() {
                     Duration::from_millis(timer_settings.borrow().refresh_ms.max(100) as u64);
                 if last_render.borrow().elapsed() >= interval {
                     *last_render.borrow_mut() = Instant::now();
+                    *last_state.borrow_mut() = Some(data.clone());
                     render_state(&data, &ui, &mut *last_request.borrow_mut());
                 } else {
                     *pending_state.borrow_mut() = Some(data);
